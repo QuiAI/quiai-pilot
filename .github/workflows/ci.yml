@@ -16,4 +16,5 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      # Avoid concurrent cold Chromium launches competing on small hosted runners.
+      - run: cargo test --locked -- --test-threads=1
