@@ -2,19 +2,60 @@
 
 `qpilot` 是给 Coding Harness 按需调用的本地 Web 和桌面应用验收工具。一个 Rust 二进制同时承担 CLI 和 Daemon，直接连接原生 CDP。无需 Node.js、Playwright 或浏览器驱动。嵌入二进制的短脚本只在目标页面的 JavaScript 上下文中运行。
 
-## 安装和首次验收
+## 安装
 
-使用当前稳定版 Rust 和本机 Chrome、Chromium 或 Edge。先启动要验收的 Web 服务。以下命令中的 SID 替换为首条输出的 sessionId。
+### 预编译版
+
+从 [GitHub Releases](https://github.com/TaiAiAc/quiteer-pilot/releases/latest) 安装最新稳定版，无需克隆项目或安装 Rust。命令会执行仓库中的脚本，可先查看 [install.sh](scripts/install.sh) 和 [install.ps1](scripts/install.ps1)。脚本按平台下载归档并校验 SHA256SUMS.txt，校验失败时保留原安装。
+
+**Linux x86_64（glibc）、macOS Apple Silicon 和 Intel**
 
 ```sh
-cargo install --path . --locked
+curl -fsSL https://raw.githubusercontent.com/TaiAiAc/quiteer-pilot/main/scripts/install.sh | sh
+```
+
+默认安装到 `~/.local/bin/qpilot`。如果当前 shell 找不到命令，在 shell 配置中加入 `export PATH="$HOME/.local/bin:$PATH"` 并重新打开终端。
+
+**Windows x64 PowerShell**
+
+```powershell
+irm https://raw.githubusercontent.com/TaiAiAc/quiteer-pilot/main/scripts/install.ps1 | iex
+```
+
+默认安装到 `%LOCALAPPDATA%\Programs\qpilot` 并加入用户 PATH。两套脚本均可用环境变量 `QPILOT_INSTALL_DIR` 指定目录，指定后自行配置 PATH。离线安装时把对应归档和 SHA256SUMS.txt 放在同一目录，设置 `QPILOT_RELEASE_DIR` 指向该目录后运行本地脚本。
+
+### 使用 Cargo
+
+已安装稳定版 Rust 时，可从 GitHub 全局安装。
+
+```sh
+cargo install --git https://github.com/TaiAiAc/quiteer-pilot --locked
+```
+
+在源码目录执行 `cargo install --path . --locked` 也可安装。
+
+### 接入 Harness
+
+```sh
+qpilot skill
+qpilot install-skill
+qpilot install-skill --dir "$HOME/.claude/skills/quiteer-pilot"
+```
+
+第一条打印内置说明书，第二条安装到 Codex 的 `~/.agents/skills/quiteer-pilot/SKILL.md`，第三条用于 Claude Code。`--dir` 指定直接存放 SKILL.md 的目录。重复安装内容相同的文件不会改写，覆盖不同内容需显式传 `--force`。这些命令离线运行，不会启动 Daemon。使用 `qpilot skill --json` 可读取结构化结果。
+
+## 首次验收
+
+确保本机有 Chrome、Chromium 或 Edge，先启动要验收的 Web 服务。以下命令中的 SID 替换为首条输出的 sessionId。
+
+```sh
 qpilot launch --url http://127.0.0.1:3000 --json
 qpilot inspect --session SID --query Save --json
 echo '[{"action":"click","locator":"@e1"},{"action":"assertText","text":"Saved"},{"action":"assertNoErrors"}]' | qpilot run --session SID --stdin --json
 qpilot close --session SID --json
 ```
 
-Harness 使用说明见 [SKILL.md](SKILL.md)。每次调用只向 stdout 写一行 JSON。退出码 0 表示通过，1 表示步骤或断言失败，2 表示参数、会话或连接错误。单次 CDP 调用超时（15 秒）在 run 中按步骤失败处理，连接断开则返回 2。计划执行到首个失败步骤即停止，报告包含各步 action、ms、ok，失败时附 error 和可用的 screenshot 路径。
+Harness 使用说明见 [SKILL.md](SKILL.md)。除 `qpilot skill` 的 Markdown 输出外，操作命令向 stdout 写一行 JSON。退出码 0 表示通过，1 表示步骤或断言失败，2 表示参数、会话或连接错误。单次 CDP 调用超时（15 秒）在 run 中按步骤失败处理，连接断开则返回 2。计划执行到首个失败步骤即停止，报告包含各步 action、ms、ok，失败时附 error 和可用的 screenshot 路径。
 
 ## 启动和感知
 
@@ -81,3 +122,7 @@ cargo build --release --locked
 ```
 
 集成测试使用本地临时 HTTP/WS 服务和真实 Chromium 系浏览器，覆盖启动、附加、动作、正反断言、脱敏和清理。IPC 由测试页模拟两种桥，Linux 另用可执行夹具验证 --cmd 和 --app 的端口及日志。
+
+## 发布
+
+推送 `v*` 标签触发 [Release](.github/workflows/release.yml)。流水线构建 Windows x64、Linux x64、macOS arm64 和 x64 的归档，逐平台执行安装测试，再生成 SHA256SUMS.txt 并发布 GitHub Release。手动运行工作流或在 main 修改安装脚本、发布工作流只生成测试产物，不会创建正式版本。

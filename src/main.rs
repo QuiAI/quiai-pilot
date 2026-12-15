@@ -2,6 +2,7 @@ mod browser;
 mod cdp;
 mod observe;
 mod plan;
+mod skill;
 mod template;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -39,6 +40,19 @@ struct Cli {
 }
 #[derive(Subcommand, Serialize, Deserialize)]
 enum Action {
+    /// Print the embedded Harness skill without starting a daemon
+    #[serde(skip)]
+    Skill,
+    /// Install SKILL.md (default: ~/.agents/skills/quiteer-pilot)
+    #[serde(skip)]
+    InstallSkill {
+        /// Exact directory that will contain SKILL.md
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Replace a different SKILL.md in the destination directory
+        #[arg(long)]
+        force: bool,
+    },
     #[command(group=clap::ArgGroup::new("source").required(true).args(["url","cmd","app"]))]
     /// Start an isolated browser or a CDP-compatible executable
     Launch {
@@ -230,7 +244,17 @@ fn main() {
         return;
     }
     let result = match Cli::try_parse() {
-        Ok(cli) => client(cli.action).unwrap_or_else(failure),
+        Ok(cli) => match cli.action {
+            Action::Skill if !cli.json => {
+                print!("{}", skill::TEXT);
+                return;
+            }
+            Action::Skill => json!({"ok":true,"skill":skill::TEXT}),
+            Action::InstallSkill { dir, force } => {
+                skill::install(dir, force).unwrap_or_else(failure)
+            }
+            other => client(other).unwrap_or_else(failure),
+        },
         Err(e) if e.use_stderr() && env::args_os().any(|a| a == "--json") => failure(e.into()),
         Err(e) => e.exit(),
     };
@@ -240,6 +264,7 @@ fn main() {
 type Sessions = Arc<Mutex<HashMap<String, Arc<Mutex<Option<browser::Session>>>>>>;
 async fn handle(req: Request, sessions: Sessions) -> Result<Value> {
     match req.action {
+        Action::Skill | Action::InstallSkill { .. } => bail!("local command"),
         a @ (Action::Launch { .. } | Action::Attach { .. }) => {
             let (session, targets) = browser::open(a, &req.cwd).await?;
             let id = Uuid::new_v4().simple().to_string();

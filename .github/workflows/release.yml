@@ -1,0 +1,110 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - scripts/install.*
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      QPILOT_RELEASE_DIR: ${{ github.workspace }}/dist
+      QPILOT_INSTALL_DIR: ${{ github.workspace }}/test install
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Package and test Windows installer
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          New-Item -Type Directory dist | Out-Null
+          $file = "qpilot-$env:TARGET.zip"
+          Compress-Archive -LiteralPath "target/$env:TARGET/release/qpilot.exe" -DestinationPath "dist/$file"
+          $hash = (Get-FileHash "dist/$file" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $file" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          Get-Content -Raw scripts/install.ps1 | Invoke-Expression
+          & "$env:QPILOT_INSTALL_DIR/qpilot.exe" install-skill --dir skill
+          if ($LASTEXITCODE -ne 0) { throw 'Skill installation failed' }
+          if ((Get-FileHash SKILL.md).Hash -ne (Get-FileHash skill/SKILL.md).Hash) { throw 'Wrong skill' }
+      - name: Package and test Unix installer
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir dist
+          file="qpilot-$TARGET.tar.gz"
+          tar -czf "dist/$file" -C "target/$TARGET/release" qpilot
+          (cd dist && shasum -a 256 "$file" > SHA256SUMS.txt)
+          if [[ "$TARGET" == x86_64-apple-darwin ]]; then
+            lipo -verify_arch x86_64 "target/$TARGET/release/qpilot"
+            arch -x86_64 /bin/sh scripts/install.sh
+          else
+            sh scripts/install.sh
+          fi
+          "$QPILOT_INSTALL_DIR/qpilot" install-skill --dir skill
+          cmp SKILL.md skill/SKILL.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qpilot-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  bundle:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: qpilot-*
+          merge-multiple: true
+          path: dist
+      - name: Verify release contents and compute SHA-256
+        working-directory: dist
+        run: |
+          sha256sum qpilot-{aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-gnu}.tar.gz qpilot-x86_64-pc-windows-msvc.zip > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    needs: bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: dist
+      - name: Upload archives and checksums to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
