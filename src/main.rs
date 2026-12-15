@@ -122,6 +122,32 @@ fn connect() -> Result<(TcpStream, String)> {
     )?;
     Ok((stream, s.token))
 }
+// A caller capturing stdout waits for EOF. Windows can inherit the original
+// pipe handles even if the child's standard streams are redirected to NUL.
+#[cfg(windows)]
+fn isolate_cli_pipes() -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
+        Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
+    };
+    for handle in [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ] {
+        // SAFETY: stdio owns these handles for this single-threaded CLI's lifetime.
+        // Only the inheritance flag changes, leaving the handles open for the caller.
+        unsafe {
+            if GetFileType(handle) == FILE_TYPE_PIPE
+                && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
 fn client(action: Action) -> Result<Value> {
     let mut secrets = template::Secrets::default();
     let steps = if let Action::Run { file, .. } = &action {
@@ -148,6 +174,7 @@ fn client(action: Action) -> Result<Value> {
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
+                isolate_cli_pipes()?;
                 cmd.creation_flags(0x08000200);
             }
             let mut child = cmd
