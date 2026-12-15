@@ -1,0 +1,32 @@
+---
+name: quiteer-pilot
+description: 在需要验收本地 Web、Electron 或 WebView2 行为时被动调用 qpilot。
+---
+
+禁止要求用户手动开启调试端口，禁止临时修改业务代码埋点。只操作授权的本地应用。
+
+1. Web 服务就绪后执行 `qpilot launch --url http://127.0.0.1:3000 --json`。
+   桌面应用用 `qpilot launch --app /path/to/executable --json` 或 `qpilot launch --cmd "electron ." --json`。
+   仅在端口已知且已开启时用 `qpilot attach --port PORT --json`。
+2. 保存 sessionId 为 SID。多页面时从 targets 选 id，在 inspect 和 run 传同一 --target。
+   `qpilot inspect --session "$SID" --json`，必要时加 `--query Save`。
+   句柄仅适用于最近一次检查的文档。导航后重新检查或改用 testid。
+3. 根据实际页面生成一次批量计划。变量由 qpilot 展开，不要在命令行中粘贴密码。
+
+```sh
+qpilot run --session "$SID" --stdin --json <<'JSON'
+[
+  {"action":"fill","locator":{"testid":"username"},"value":"${TEST_USER}"},
+  {"action":"click","locator":{"role":"button","name":"Save"}},
+  {"action":"assertResponse","url":"/api/save","status":200},
+  {"action":"assertText","text":"Saved","timeoutMs":5000},
+  {"action":"assertNoErrors"}
+]
+JSON
+```
+
+4. 按需用 upload、assertWsFrame、assertIpc 或 assertLog，字段见 README.md。
+   使用条件等待，不加固定延时。退出码 0 通过，1 查失败步骤和截图，2 查参数或连接。
+   截图可能含敏感信息，默认只报告路径。不要回显环境变量和原始日志。
+5. 无论成功失败，在 finally 中执行 `qpilot close --session "$SID" --json`，保留原验收退出码。
+   只关闭本任务的会话。不要在共享环境使用 close --all。

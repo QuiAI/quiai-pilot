@@ -1,0 +1,686 @@
+use super::*;
+use base64::prelude::*;
+use futures_util::{SinkExt, StreamExt};
+use observe::{ContextData, History, short};
+use plan::{ActionKind::*, Condition, Direction, Locator, Step};
+use std::{collections::HashSet, path::Path, sync::Mutex as Lock};
+use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
+
+type Socket = WebSocketStream<tokio::net::TcpStream>;
+pub struct Page {
+    writer: futures_util::stream::SplitSink<Socket, Message>,
+    replies: tokio::sync::mpsc::Receiver<Value>,
+    pump: tokio::task::JoinHandle<()>,
+    history: Arc<Lock<History>>,
+    context: ContextData,
+    binding: String,
+    script: String,
+    seq: u64,
+    handles: HashMap<String, u64>,
+    inspected_loader: String,
+}
+impl Drop for Page {
+    fn drop(&mut self) {
+        self.pump.abort()
+    }
+}
+#[derive(Debug)]
+struct Disconnected;
+impl std::fmt::Display for Disconnected {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "CDP disconnected")
+    }
+}
+impl std::error::Error for Disconnected {}
+fn ax(tree: &Value) -> impl Iterator<Item = (u64, &str, &str)> {
+    tree["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| {
+            if n["ignored"] == true {
+                return None;
+            }
+            Some((
+                n["backendDOMNodeId"].as_u64()?,
+                n["role"]["value"].as_str()?,
+                n["name"]["value"].as_str().unwrap_or(""),
+            ))
+        })
+}
+const VISIBLE: &str = "return this.isConnected && this.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) && this.getClientRects().length>0";
+fn controls<'a>(tree: &'a Value, query: &'a str) -> impl Iterator<Item = (u64, &'a str, &'a str)> {
+    ax(tree).filter(move |&(_, role, name)| {
+        matches!(
+            role,
+            "button"
+                | "link"
+                | "searchbox"
+                | "textbox"
+                | "checkbox"
+                | "radio"
+                | "combobox"
+                | "switch"
+                | "menuitem"
+                | "slider"
+                | "option"
+                | "tab"
+                | "listbox"
+                | "spinbutton"
+                | "treeitem"
+                | "menuitemcheckbox"
+                | "menuitemradio"
+                | "togglebutton"
+                | "DisclosureTriangle"
+        ) && format!("{role} {name}").to_lowercase().contains(query)
+    })
+}
+fn compress<'a>(
+    elements: impl IntoIterator<Item = (u64, &'a str, &'a str)>,
+    handles: &mut HashMap<String, u64>,
+) -> Value {
+    handles.clear();
+    let mut rows = vec![];
+    let mut more = false;
+    for (id, role, name) in elements {
+        if rows.len() == 20 || rows.iter().map(String::len).sum::<usize>() >= 800 {
+            more = true;
+            break;
+        }
+        let key = format!("@e{}", rows.len() + 1);
+        handles.insert(key.clone(), id);
+        rows.push(format!("{key} {role} {}", short(name, 40)));
+    }
+    json!({"ok":true,"elements":rows,"more":more})
+}
+impl Page {
+    pub async fn connect(port: u16, url: &str, context: ContextData) -> Result<Self> {
+        let (_, path) = url
+            .strip_prefix("ws://")
+            .and_then(|s| s.split_once('/'))
+            .context("invalid CDP URL")?;
+        let tcp = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+        tcp.set_nodelay(true)?;
+        let (socket, _) = timeout(
+            Duration::from_secs(5),
+            tokio_tungstenite::client_async(format!("ws://127.0.0.1:{port}/{path}"), tcp),
+        )
+        .await??;
+        let (writer, mut input) = socket.split();
+        let (tx, replies) = tokio::sync::mpsc::channel(16);
+        let history = Arc::new(Lock::new(History::default()));
+        let binding = format!("__qp_{}", Uuid::new_v4().simple());
+        // Never block event ingestion while the CLI is idle between calls.
+        let pump = tokio::spawn({
+            let (trace, name, ctx) = (history.clone(), binding.clone(), context.clone());
+            async move {
+                while let Some(Ok(msg)) = input.next().await {
+                    let Message::Text(s) = msg else { continue };
+                    let Ok(v) = serde_json::from_str::<Value>(&s) else {
+                        continue;
+                    };
+                    if v.get("id").is_some() {
+                        if tx.send(v).await.is_err() {
+                            break;
+                        }
+                    } else {
+                        trace.lock().unwrap().record(&v, &name, &ctx);
+                    }
+                }
+            }
+        });
+        let mut page = Self {
+            writer,
+            replies,
+            pump,
+            history,
+            context,
+            binding,
+            script: String::new(),
+            seq: 0,
+            handles: HashMap::new(),
+            inspected_loader: String::new(),
+        };
+        for domain in ["Page", "Runtime", "Network", "Accessibility"] {
+            page.call(&format!("{domain}.enable"), json!({})).await?;
+        }
+        page.call("Runtime.addBinding", json!({"name":page.binding}))
+            .await?;
+        let source = include_str!("invoke.js").replace("__BINDING__", &page.binding);
+        let result = page
+            .call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({"source":source,"runImmediately":true}),
+            )
+            .await?;
+        page.script = result["identifier"]
+            .as_str()
+            .context("missing CDP script id")?
+            .into();
+        // Older WebViews ignore runImmediately. The hook is idempotent.
+        let _ = page.eval(&source).await;
+        Ok(page)
+    }
+    pub async fn detach(&mut self) {
+        let _ = self
+            .call(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({"identifier":self.script}),
+            )
+            .await;
+        let _ = self
+            .eval(&format!("globalThis.{}?.installed?.()", self.binding))
+            .await;
+        let _ = self
+            .call("Runtime.removeBinding", json!({"name":self.binding}))
+            .await;
+    }
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.seq += 1;
+        let id = self.seq;
+        timeout(Duration::from_secs(15), async {
+            let msg = json!({"id":id,"method":method,"params":params});
+            self.writer
+                .send(Message::text(msg.to_string()))
+                .await
+                .map_err(|_| Disconnected)?;
+            while let Some(mut v) = self.replies.recv().await {
+                if v["id"] != id {
+                    continue;
+                } // a cancelled step can still have an outstanding reply
+                ensure!(
+                    v.get("error").is_none(),
+                    "{method}: {}",
+                    v["error"]["message"]
+                );
+                return Ok(v["result"].take());
+            }
+            Err(Disconnected.into())
+        })
+        .await
+        .map_err(|_| Disconnected)?
+    }
+    async fn response(
+        &mut self,
+        url: &str,
+        status: u16,
+        body: Option<&str>,
+        checked: &mut HashSet<String>,
+    ) -> Result<bool> {
+        let ids: Vec<_> = self
+            .history
+            .lock()
+            .unwrap()
+            .responses
+            .iter()
+            .rev()
+            .filter(|r| {
+                r.status == status
+                    && r.url.contains(url)
+                    && (body.is_none() || r.finished)
+                    && !checked.contains(&r.id)
+            })
+            .map(|r| r.id.clone())
+            .collect();
+        let Some(needle) = body else {
+            return Ok(!ids.is_empty());
+        };
+        for id in ids {
+            let result = self
+                .call("Network.getResponseBody", json!({"requestId":id}))
+                .await;
+            checked.insert(id);
+            let v = match result {
+                Ok(v) => v,
+                Err(e) if e.is::<Disconnected>() => return Err(e),
+                Err(_) => continue,
+            };
+            let raw = v["body"].as_str().unwrap_or_default();
+            if v["base64Encoded"] == true {
+                if let Ok(data) = BASE64_STANDARD.decode(raw)
+                    && String::from_utf8_lossy(&data).contains(needle)
+                {
+                    return Ok(true);
+                }
+            } else if raw.contains(needle) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    async fn eval(&mut self, js: &str) -> Result<Value> {
+        let v = self
+            .call(
+                "Runtime.evaluate",
+                json!({"expression":js,"returnByValue":true}),
+            )
+            .await?;
+        ensure!(v["exceptionDetails"].is_null(), "script evaluation failed");
+        Ok(v["result"]["value"].clone())
+    }
+    pub async fn navigate(&mut self, url: &str) -> Result<()> {
+        let r = self.call("Page.navigate", json!({"url":url})).await?;
+        ensure!(r["errorText"].is_null(), "navigation: {}", r["errorText"]);
+        let Some(loader) = r["loaderId"].as_str() else {
+            return Ok(());
+        };
+        timeout(Duration::from_secs(15), async {
+            loop {
+                let ready = self.eval("document.readyState").await;
+                if let Err(ref e) = ready
+                    && e.is::<Disconnected>()
+                {
+                    return ready.map(|_| ());
+                }
+                if self.history.lock().unwrap().loader == loader
+                    && ready.is_ok_and(|v| v == "complete")
+                {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .context("navigation timeout")?
+    }
+    async fn tree(&mut self) -> Result<Value> {
+        self.call("Accessibility.getFullAXTree", json!({})).await
+    }
+    pub async fn inspect(&mut self, query: Option<String>) -> Result<Value> {
+        let tree = self.tree().await?;
+        self.inspected_loader = self.history.lock().unwrap().loader.clone();
+        let query = query.unwrap_or_default().to_lowercase();
+        let mut visible = Vec::new();
+        for item in controls(&tree, &query) {
+            let node = self.resolve(item.0).await?;
+            if let Some(id) = node["objectId"].as_str()
+                && self.element(id, VISIBLE).await? == true
+            {
+                visible.push(item);
+                if visible.len() > 20 {
+                    break;
+                }
+            }
+        }
+        self.call("Runtime.releaseObjectGroup", json!({"objectGroup":"step"}))
+            .await?;
+        let names: Vec<_> = visible
+            .iter()
+            .map(|(_, _, name)| self.context.mask(name))
+            .collect();
+        Ok(compress(
+            visible
+                .iter()
+                .zip(&names)
+                .map(|((id, r, _), s)| (*id, *r, s.as_str())),
+            &mut self.handles,
+        ))
+    }
+    async fn resolve(&mut self, id: u64) -> Result<Value> {
+        match self
+            .call(
+                "DOM.resolveNode",
+                json!({"backendNodeId":id,"objectGroup":"step"}),
+            )
+            .await
+        {
+            Ok(v) => Ok(v["object"].clone()),
+            Err(e) if e.to_string().contains("No node with given id") => Ok(Value::Null),
+            Err(e) => Err(e),
+        }
+    }
+    async fn locate(&mut self, loc: &Locator) -> Result<Option<String>> {
+        if matches!(loc, Locator::Handle(_)) {
+            ensure!(
+                self.history.lock().unwrap().loader == self.inspected_loader,
+                "document changed; inspect again"
+            );
+        }
+        let id = match loc {
+            Locator::Handle(key) => Some(
+                *self
+                    .handles
+                    .get(key)
+                    .context("unknown handle; inspect again")?,
+            ),
+            Locator::Role { role, name } => ax(&self.tree().await?)
+                .find(|(_, r, n)| r == role && n == name)
+                .map(|t| t.0),
+            _ => None,
+        };
+        let v = if let Some(id) = id {
+            self.resolve(id).await?
+        } else {
+            let js = match loc {
+                Locator::Role { .. } => return Ok(None),
+                Locator::Css { css } => format!("document.querySelector({})", json!(css)),
+                Locator::Test { testid } => format!(
+                    "Array.from(document.querySelectorAll('[data-testid]')).find(e=>e.dataset.testid==={})",
+                    json!(testid)
+                ),
+                Locator::Text { text } => format!(
+                    "Array.from(document.querySelectorAll('body *')).reverse().find(e=>e.checkVisibility()&&e.innerText?.includes({}))",
+                    json!(text)
+                ),
+                _ => unreachable!(),
+            };
+            let r = self
+                .call(
+                    "Runtime.evaluate",
+                    json!({"expression":js,"objectGroup":"step"}),
+                )
+                .await?;
+            ensure!(r["exceptionDetails"].is_null(), "invalid selector");
+            r["result"].clone()
+        };
+        Ok(v["objectId"].as_str().map(String::from))
+    }
+    async fn element(&mut self, id: &str, body: &str) -> Result<Value> {
+        let v=self.call("Runtime.callFunctionOn",json!({"objectId":id,"functionDeclaration":format!("function(){{{body}}}"),"returnByValue":true})).await?;
+        ensure!(v["exceptionDetails"].is_null(), "element operation failed");
+        Ok(v["result"]["value"].clone())
+    }
+    async fn attempt(
+        &mut self,
+        op: &plan::ActionKind,
+        cwd: &Path,
+        checked: &mut HashSet<String>,
+    ) -> Result<bool> {
+        let locator =
+            match op {
+                Navigate { url } => {
+                    self.navigate(url).await?;
+                    return Ok(true);
+                }
+                AssertUrl { url }
+                | Wait {
+                    state: Condition::Url,
+                    value: Some(url),
+                    ..
+                } => {
+                    return Ok(self
+                        .eval("location.href")
+                        .await?
+                        .as_str()
+                        .is_some_and(|s| s.contains(url)));
+                }
+                AssertNoErrors => {
+                    self.eval("0").await?;
+                    let trace = self.history.lock().unwrap();
+                    ensure!(trace.errors.is_empty(), "{}", trace.errors.join(" | "));
+                    return Ok(true);
+                }
+                Upload { locator, path } => {
+                    let Some(id) = self.locate(locator).await? else {
+                        return Ok(false);
+                    };
+                    if self
+                        .element(&id, "return this.matches('input[type=file]:enabled')")
+                        .await?
+                        != true
+                    {
+                        return Ok(false);
+                    }
+                    let file = cwd.join(path);
+                    ensure!(file.is_file(), "upload file does not exist");
+                    self.call(
+                        "DOM.setFileInputFiles",
+                        json!({"objectId":id,"files":[file]}),
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+                AssertResponse { url, status, body } => {
+                    return self.response(url, *status, body.as_deref(), checked).await;
+                }
+                AssertWsFrame {
+                    direction,
+                    url,
+                    contains,
+                } => {
+                    let sent = matches!(direction, Direction::Sent);
+                    return Ok(self.history.lock().unwrap().frames.iter().any(
+                        |(out, addr, data)| {
+                            sent == *out
+                                && url.as_ref().is_none_or(|u| addr.contains(u))
+                                && data.contains(contains)
+                        },
+                    ));
+                }
+                AssertIpc { channel, contains } => {
+                    return Ok(self.history.lock().unwrap().calls.iter().any(|(ch, args)| {
+                        ch == channel && contains.as_ref().is_none_or(|s| args.contains(s))
+                    }));
+                }
+                AssertLog { stream, contains } => {
+                    return Ok(self.context.logged(*stream, contains));
+                }
+                Click { locator }
+                | Hover { locator }
+                | Fill { locator, .. }
+                | Select { locator, .. }
+                | AssertVisible { locator } => Some(locator),
+                Wait { locator, .. } | AssertText { locator, .. } | Press { locator, .. } => {
+                    locator.as_ref()
+                }
+                Screenshot { .. } => unreachable!(),
+            };
+        let hidden = matches!(
+            op,
+            Wait {
+                state: Condition::Hidden,
+                ..
+            }
+        );
+        let mut id = String::new();
+        if let Some(loc) = locator {
+            let Some(object) = self.locate(loc).await? else {
+                return Ok(hidden);
+            };
+            id = object;
+            let visible = self.element(&id, VISIBLE).await? == true;
+            if hidden {
+                return Ok(!visible);
+            }
+            if !visible {
+                return Ok(false);
+            }
+            if matches!(
+                op,
+                Click { .. } | Fill { .. } | Select { .. } | Press { .. }
+            ) && self
+                .element(&id, "return this.matches(':disabled,[aria-disabled=true]')")
+                .await?
+                == true
+            {
+                return Ok(false);
+            }
+        }
+        match op {
+            AssertText { text, .. }
+            | Wait {
+                state: Condition::Text,
+                value: Some(text),
+                ..
+            } => {
+                let v = if id.is_empty() {
+                    self.eval("document.body?.innerText").await?
+                } else {
+                    self.element(&id, "return this.value ?? this.innerText")
+                        .await?
+                };
+                return Ok(v.as_str().is_some_and(|s| s.contains(text)));
+            }
+            Click { .. } | Hover { .. } => {
+                let p = self
+                    .element(
+                        &id,
+                        r#"
+                    this.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
+                    const r=this.getBoundingClientRect(), x=r.x+r.width/2, y=r.y+r.height/2;
+                    return this.contains(document.elementFromPoint(x,y)) ? [x,y] : null;
+                "#,
+                    )
+                    .await?;
+                if p.is_null() {
+                    return Ok(false);
+                }
+                self.call(
+                    "Input.dispatchMouseEvent",
+                    json!({"type":"mouseMoved","x":p[0],"y":p[1]}),
+                )
+                .await?;
+                if matches!(op, Click { .. }) {
+                    for kind in ["mousePressed", "mouseReleased"] {
+                        self.call(
+                            "Input.dispatchMouseEvent",
+                            json!({
+                                "type":kind,"x":p[0],"y":p[1],"button":"left","clickCount":1
+                            }),
+                        )
+                        .await?;
+                    }
+                }
+            }
+            Fill { value, .. } => {
+                let ready = self
+                    .element(
+                        &id,
+                        r#"
+                    if(this.readOnly)return false;
+                    this.focus();
+                    if(this.isContentEditable){
+                        const r=document.createRange();
+                        r.selectNodeContents(this);
+                        getSelection().removeAllRanges();
+                        getSelection().addRange(r);
+                    }else this.select();
+                    return document.activeElement===this;
+                "#,
+                    )
+                    .await?;
+                if ready != true {
+                    return Ok(false);
+                }
+                self.call("Input.insertText", json!({"text":value})).await?;
+            }
+            Press { key, .. } => {
+                if !id.is_empty()
+                    && self
+                        .element(&id, "this.focus();return document.activeElement===this")
+                        .await?
+                        != true
+                {
+                    return Ok(false);
+                }
+                let (vk, text) = plan::key_event(key).context("unsupported key")?;
+                for kind in ["keyDown", "keyUp"] {
+                    self.call(
+                        "Input.dispatchKeyEvent",
+                        json!({
+                            "type":kind,"key":if key=="Space"{" "}else{key},
+                            "windowsVirtualKeyCode":vk,"text":if kind=="keyDown"{text}else{""}
+                        }),
+                    )
+                    .await?;
+                }
+            }
+            Select { value, .. } => {
+                let js = format!(
+                    r#"
+                    const v={};
+                    if(!Array.from(this.options).some(o=>o.value===v&&!o.disabled))return false;
+                    this.value=v;
+                    for(const t of ['input','change'])this.dispatchEvent(new Event(t,{{bubbles:true}}));
+                    return true;
+                "#,
+                    json!(value)
+                );
+                return Ok(self.element(&id, &js).await? == true);
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+    async fn capture(&mut self, cwd: &Path, path: Option<&Path>) -> Result<PathBuf> {
+        let path = match path {
+            Some(p) => cwd.join(p),
+            None => cache()?.join(format!("{}.jpg", Uuid::new_v4())),
+        };
+        let format = if path.extension().is_some_and(|x| x == "png") {
+            "png"
+        } else {
+            "jpeg"
+        };
+        let v = self
+            .call("Page.captureScreenshot", json!({"format":format}))
+            .await?;
+        let bytes = BASE64_STANDARD.decode(v["data"].as_str().context("missing screenshot")?)?;
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(&path, bytes)?;
+        Ok(path)
+    }
+    async fn execute(&mut self, step: &Step, cwd: &Path) -> Result<Option<PathBuf>> {
+        if let Screenshot { path } = &step.op {
+            return self.capture(cwd, path.as_deref()).await.map(Some);
+        }
+        let mut checked = HashSet::new();
+        loop {
+            ensure!(!self.replies.is_closed(), Disconnected);
+            let attempt = self.attempt(&step.op, cwd, &mut checked).await;
+            match attempt {
+                Ok(true) => return Ok(None),
+                Ok(false) => {}
+                Err(e) if e.to_string().contains("Execution context was destroyed") => {}
+                Err(e) => return Err(e),
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+    pub async fn run(&mut self, steps: Vec<Step>, cwd: &Path) -> Result<Value> {
+        let mut reports = vec![];
+        for step in steps {
+            let start = Instant::now();
+            let result = timeout(Duration::from_millis(step.ms), self.execute(&step, cwd))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("timeout after {} ms", step.ms)));
+            let mut report = json!({"action":serde_json::to_value(&step.op)?["action"],"ms":start.elapsed().as_millis(),"ok":result.is_ok()});
+            match result {
+                Ok(Some(p)) => report["screenshot"] = json!(p),
+                Ok(None) => {}
+                Err(e) => {
+                    if e.is::<Disconnected>() {
+                        return Err(e);
+                    }
+                    report["error"] = json!(short(&self.context.mask(&e.to_string()), 600));
+                    match self.capture(cwd, None).await {
+                        Ok(p) => report["screenshot"] = json!(p),
+                        Err(err) => report["screenshotError"] = json!(err.to_string()),
+                    }
+                }
+            }
+            self.call("Runtime.releaseObjectGroup", json!({"objectGroup":"step"}))
+                .await?;
+            let ok = report["ok"] == true;
+            reports.push(report);
+            if !ok {
+                return Ok(json!({"ok":false,"steps":reports}));
+            }
+        }
+        Ok(json!({"ok":true,"steps":reports}))
+    }
+}
+#[test]
+fn mapping() {
+    let tree = json!({"nodes":[{"role":{"value":"generic"},"backendDOMNodeId":3},{"role":{"value":"button"},"ignored":true,"backendDOMNodeId":4},{"role":{"value":"link"},"backendDOMNodeId":5},{"role":{"value":"button"},"name":{"value":"Save"},"backendDOMNodeId":42}]});
+    let mut map = HashMap::new();
+    compress(controls(&tree, ""), &mut map);
+    assert_eq!(map.len(), 2);
+    assert_eq!(map["@e2"], 42);
+    let out = compress(controls(&tree, "save"), &mut map);
+    assert_eq!(map.len(), 1);
+    assert_eq!(out["elements"][0], "@e1 button Save");
+    assert_eq!(map["@e1"], 42);
+}

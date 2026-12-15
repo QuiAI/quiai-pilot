@@ -1,0 +1,367 @@
+mod browser;
+mod cdp;
+mod observe;
+mod plan;
+mod template;
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Parser, Subcommand};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    env, fs,
+    io::{self, BufRead, Write},
+    net::{Ipv4Addr, TcpStream},
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::Mutex,
+    time::timeout,
+};
+use uuid::Uuid;
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Verify local browser and desktop UI sessions via CDP"
+)]
+struct Cli {
+    /// Emit one JSON response (also the default)
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    action: Action,
+}
+#[derive(Subcommand, Serialize, Deserialize)]
+enum Action {
+    #[command(group=clap::ArgGroup::new("source").required(true).args(["url","cmd","app"]))]
+    /// Start an isolated browser or a CDP-compatible executable
+    Launch {
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        cmd: Option<String>,
+        #[arg(long)]
+        app: Option<PathBuf>,
+        #[arg(long, requires = "url", conflicts_with = "headed")]
+        headless: bool,
+        #[arg(long, requires = "url")]
+        headed: bool,
+    },
+    /// Connect to an existing local debugging port without taking ownership
+    Attach {
+        #[arg(long,value_parser=clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+    /// List visible controls and refresh short handles for a target
+    Inspect {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+    },
+    #[command(group=clap::ArgGroup::new("input").required(true).args(["file","stdin"]))]
+    /// Execute a JSON array from a file or stdin, stopping at the first failure
+    Run {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        target: Option<String>,
+        file: Option<PathBuf>,
+        #[arg(long)]
+        stdin: bool,
+    },
+    #[command(group=clap::ArgGroup::new("scope").required(true).args(["session","all"]))]
+    /// Release sessions and stop only managed process trees
+    Close {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+}
+#[derive(Serialize, Deserialize)]
+struct Request {
+    token: String,
+    action: Action,
+    cwd: PathBuf,
+    steps: Vec<plan::Step>,
+    #[serde(default)]
+    secrets: template::Secrets,
+}
+#[derive(Serialize, Deserialize)]
+struct State {
+    port: u16,
+    token: String,
+}
+fn cache() -> Result<PathBuf> {
+    let path = env::var_os("QPILOT_CACHE")
+        .map(PathBuf::from)
+        .or_else(|| dirs::cache_dir().map(|p| p.join("quiteer-pilot")))
+        .context("set QPILOT_CACHE")?;
+    fs::create_dir_all(&path)?;
+    Ok(path)
+}
+fn connect() -> Result<(TcpStream, String)> {
+    let s: State = serde_json::from_slice(&fs::read(cache()?.join("state.json"))?)?;
+    let stream = TcpStream::connect_timeout(
+        &(Ipv4Addr::LOCALHOST, s.port).into(),
+        Duration::from_millis(250),
+    )?;
+    Ok((stream, s.token))
+}
+fn client(action: Action) -> Result<Value> {
+    let mut secrets = template::Secrets::default();
+    let steps = if let Action::Run { file, .. } = &action {
+        let data = if let Some(path) = file {
+            fs::read(path)?
+        } else {
+            let mut data = vec![];
+            std::io::Read::read_to_end(&mut io::stdin(), &mut data)?;
+            data
+        };
+        plan::parse(&data, &mut secrets)?
+    } else {
+        vec![]
+    };
+    let (mut stream, token) = match connect() {
+        Ok(pair) => pair,
+        Err(_) => {
+            let mut cmd = Command::new(env::current_exe()?);
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000200);
+            }
+            let mut child = cmd
+                .arg("__daemon")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let start = Instant::now();
+            loop {
+                if let Ok(pair) = connect() {
+                    break pair;
+                }
+                if start.elapsed() > Duration::from_secs(3) {
+                    bail!("daemon unavailable: {:?}", child.try_wait()?)
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    };
+    let mut data = serde_json::to_vec(&Request {
+        token,
+        action,
+        cwd: env::current_dir()?,
+        steps,
+        secrets,
+    })?;
+    ensure!(data.len() < LIMIT as usize, "request too large");
+    data.push(b'\n');
+    stream.write_all(&data)?;
+    let mut line = String::new();
+    io::BufReader::new(stream).read_line(&mut line)?;
+    Ok(serde_json::from_str(&line)?)
+}
+fn failure(e: anyhow::Error) -> Value {
+    json!({"ok":false,"error":format!("{e:#}")})
+}
+fn code(v: &Value) -> i32 {
+    if v["ok"] == true {
+        0
+    } else if v["steps"].is_array() {
+        1
+    } else {
+        2
+    }
+}
+fn main() {
+    if env::args_os().nth(1).is_some_and(|s| s == "__daemon") {
+        if let Err(e) = daemon() {
+            eprintln!("{e:#}");
+            std::process::exit(2)
+        }
+        return;
+    }
+    let result = match Cli::try_parse() {
+        Ok(cli) => client(cli.action).unwrap_or_else(failure),
+        Err(e) if e.use_stderr() && env::args_os().any(|a| a == "--json") => failure(e.into()),
+        Err(e) => e.exit(),
+    };
+    println!("{result}");
+    std::process::exit(code(&result))
+}
+type Sessions = Arc<Mutex<HashMap<String, Arc<Mutex<Option<browser::Session>>>>>>;
+async fn handle(req: Request, sessions: Sessions) -> Result<Value> {
+    match req.action {
+        a @ (Action::Launch { .. } | Action::Attach { .. }) => {
+            let (session, targets) = browser::open(a, &req.cwd).await?;
+            let id = Uuid::new_v4().simple().to_string();
+            let mut targets = targets;
+            session.context.redact(&mut targets);
+            let reply = json!({"ok":true,"sessionId":id,"cdpPort":session.port,"targets":targets});
+            sessions
+                .lock()
+                .await
+                .insert(id, Arc::new(Mutex::new(Some(session))));
+            Ok(reply)
+        }
+        Action::Close { session, .. } => {
+            let mut map = sessions.lock().await;
+            let items = if let Some(id) = session {
+                vec![map.remove(&id).context("unknown session")?]
+            } else {
+                map.drain().map(|(_, v)| v).collect()
+            };
+            drop(map);
+            for item in &items {
+                if let Some(mut session) = item.lock().await.take() {
+                    session.shutdown().await;
+                }
+            }
+            Ok(json!({"ok":true,"closed":items.len()}))
+        }
+        ref action @ (Action::Inspect { ref session, .. } | Action::Run { ref session, .. }) => {
+            let item = sessions
+                .lock()
+                .await
+                .get(session)
+                .context("unknown session")?
+                .clone();
+            let mut guard = item.lock().await;
+            let active = guard.as_mut().context("closed")?;
+            let context = active.context.clone();
+            context.register(req.secrets);
+            let result: Result<Value> = async {
+                match action {
+                    Action::Inspect { target, query, .. } => {
+                        active
+                            .page(target.clone())
+                            .await?
+                            .inspect(query.clone())
+                            .await
+                    }
+                    Action::Run { target, .. } => {
+                        active
+                            .page(target.clone())
+                            .await?
+                            .run(req.steps, &req.cwd)
+                            .await
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            .await;
+            let mut reply = result.unwrap_or_else(failure);
+            context.redact(&mut reply);
+            Ok(reply)
+        }
+    }
+}
+const LIMIT: u64 = 8 << 20;
+#[tokio::main(worker_threads = 2)]
+async fn daemon() -> Result<()> {
+    let dir = cache()?;
+    let lock = fs::File::create(dir.join("daemon.lock"))?;
+    lock.try_lock()?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let state = State {
+        port: listener.local_addr()?.port(),
+        token: Uuid::new_v4().to_string(),
+    };
+    let path = dir.join("state.json");
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut tmp, &state)?;
+    tmp.persist(&path)?;
+    let sessions = Sessions::default();
+    let mut jobs = tokio::task::JoinSet::new();
+    let idle = Duration::from_secs(
+        env::var("QPILOT_IDLE_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(300),
+    );
+    let mut last = Instant::now();
+    #[cfg(target_os = "linux")]
+    {
+        // Container PID 1 may not collect orphaned Chromium helpers.
+        let _ = nix::sys::prctl::set_child_subreaper(true);
+        tokio::spawn(async {
+            use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+            let Ok(mut exits) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
+            else {
+                return;
+            };
+            while exits.recv().await.is_some() {
+                while let Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) =
+                    waitpid(None, Some(WaitPidFlag::WNOHANG))
+                {}
+            }
+        });
+    }
+    let shutdown = async {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut term = signal(SignalKind::terminate())?;
+            tokio::select! { _=term.recv()=>{}, _=tokio::signal::ctrl_c()=>{} }
+        }
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c().await?;
+        Ok::<_, io::Error>(())
+    };
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            result = listener.accept() => {
+                let (socket, _) = result?;
+                jobs.spawn(serve(socket, state.token.clone(), sessions.clone()));
+            }
+            Some(result) = jobs.join_next() => {
+                if matches!(result, Ok(Ok(()))) { last = Instant::now() }
+            }
+            _ = tokio::time::sleep(idle.saturating_sub(last.elapsed())), if jobs.is_empty() => break,
+            _ = &mut shutdown => break
+        }
+    }
+    jobs.shutdown().await;
+    for (_, item) in sessions.lock().await.drain() {
+        if let Some(mut session) = item.lock().await.take() {
+            session.shutdown().await
+        }
+    }
+    fs::remove_file(path)?;
+    Ok(())
+}
+async fn serve(mut socket: tokio::net::TcpStream, token: String, map: Sessions) -> Result<()> {
+    let mut line = String::new();
+    let mut reader = tokio::io::BufReader::new((&mut socket).take(LIMIT));
+    timeout(Duration::from_secs(5), reader.read_line(&mut line)).await??;
+    let req: Request = serde_json::from_str(&line)?;
+    ensure!(req.token == token, "invalid token");
+    let reply = handle(req, map).await.unwrap_or_else(failure);
+    socket.write_all(format!("{reply}\n").as_bytes()).await?;
+    Ok(())
+}
+#[test]
+fn exit_codes() {
+    assert_eq!(code(&json!({"ok":true})), 0);
+    assert_eq!(code(&json!({"ok":false,"steps":[]})), 1);
+    assert_eq!(code(&failure(anyhow::anyhow!("connection"))), 2);
+}
