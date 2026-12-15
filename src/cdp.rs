@@ -175,30 +175,53 @@ impl Page {
             .call("Runtime.removeBinding", json!({"name":self.binding}))
             .await;
     }
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        self.seq += 1;
-        let id = self.seq;
+    // Each batch contains independent calls of one method. Send the whole batch
+    // before waiting and restore request order even if CDP replies out of order.
+    async fn batch(&mut self, method: &str, params: Vec<Value>) -> Result<Vec<Value>> {
+        let first = self.seq + 1;
+        let mut remaining = params.len();
+        let mut replies = vec![Value::Null; remaining];
         timeout(Duration::from_secs(15), async {
-            let msg = json!({"id":id,"method":method,"params":params});
-            self.writer
-                .send(Message::text(msg.to_string()))
-                .await
-                .map_err(|_| Disconnected)?;
-            while let Some(mut v) = self.replies.recv().await {
-                if v["id"] != id {
-                    continue;
-                } // a cancelled step can still have an outstanding reply
-                ensure!(
-                    v.get("error").is_none(),
-                    "{method}: {}",
-                    v["error"]["message"]
-                );
-                return Ok(v["result"].take());
+            for param in params {
+                self.seq += 1;
+                let msg = json!({"id":self.seq,"method":method,"params":param});
+                self.writer
+                    .feed(Message::text(msg.to_string()))
+                    .await
+                    .map_err(|_| Disconnected)?;
             }
-            Err(Disconnected.into())
+            self.writer.flush().await.map_err(|_| Disconnected)?;
+            while remaining > 0 {
+                let reply = self.replies.recv().await.ok_or(Disconnected)?;
+                let Some(id) = reply["id"].as_u64() else {
+                    continue;
+                };
+                // Skip late replies from a timed out step.
+                if !(first..=self.seq).contains(&id) {
+                    continue;
+                }
+                let slot = &mut replies[(id - first) as usize];
+                if slot.is_null() {
+                    *slot = reply;
+                    remaining -= 1;
+                }
+            }
+            Ok(replies)
         })
         .await
-        .map_err(|_| Disconnected)?
+        .with_context(|| format!("CDP timeout: {method}"))?
+    }
+    fn result(method: &str, mut reply: Value) -> Result<Value> {
+        ensure!(
+            reply.get("error").is_none(),
+            "{method}: {}",
+            reply["error"]["message"]
+        );
+        Ok(reply["result"].take())
+    }
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let mut replies = self.batch(method, vec![params]).await?;
+        Self::result(method, replies.pop().unwrap())
     }
     async fn response(
         &mut self,
@@ -290,15 +313,32 @@ impl Page {
         let tree = self.tree().await?;
         self.inspected_loader = self.history.lock().unwrap().loader.clone();
         let query = query.unwrap_or_default().to_lowercase();
+        let mut candidates = controls(&tree, &query);
         let mut visible = Vec::new();
-        for item in controls(&tree, &query) {
-            let node = self.resolve(item.0).await?;
-            if let Some(id) = node["objectId"].as_str()
-                && self.element(id, VISIBLE).await? == true
-            {
-                visible.push(item);
-                if visible.len() > 20 {
-                    break;
+        while visible.len() <= 20 {
+            let items: Vec<_> = candidates.by_ref().take(16).collect();
+            if items.is_empty() {
+                break;
+            }
+            let params = items
+                .iter()
+                .map(|(id, _, _)| Self::resolve_params(*id))
+                .collect();
+            let nodes = self.batch("DOM.resolveNode", params).await?;
+            let mut checks = Vec::new();
+            let mut resolved = Vec::new();
+            for (item, node) in items.into_iter().zip(nodes) {
+                let node = Self::resolved(Self::result("DOM.resolveNode", node))?;
+                if let Some(id) = node["objectId"].as_str() {
+                    checks.push(Self::element_params(id, VISIBLE));
+                    resolved.push(item);
+                }
+            }
+            let replies = self.batch("Runtime.callFunctionOn", checks).await?;
+            for (item, reply) in resolved.into_iter().zip(replies) {
+                let result = Self::result("Runtime.callFunctionOn", reply)?;
+                if Self::element_value(result)? == true {
+                    visible.push(item)
                 }
             }
         }
@@ -316,14 +356,14 @@ impl Page {
             &mut self.handles,
         ))
     }
+    fn resolve_params(id: u64) -> Value {
+        json!({"backendNodeId":id,"objectGroup":"step"})
+    }
     async fn resolve(&mut self, id: u64) -> Result<Value> {
-        match self
-            .call(
-                "DOM.resolveNode",
-                json!({"backendNodeId":id,"objectGroup":"step"}),
-            )
-            .await
-        {
+        Self::resolved(self.call("DOM.resolveNode", Self::resolve_params(id)).await)
+    }
+    fn resolved(result: Result<Value>) -> Result<Value> {
+        match result {
             Ok(v) => Ok(v["object"].clone()),
             Err(e) if e.to_string().contains("No node with given id") => Ok(Value::Null),
             Err(e) => Err(e),
@@ -375,10 +415,33 @@ impl Page {
         };
         Ok(v["objectId"].as_str().map(String::from))
     }
+    fn element_params(id: &str, body: &str) -> Value {
+        json!({"objectId":id,"functionDeclaration":format!("function(){{{body}}}"),"returnByValue":true})
+    }
     async fn element(&mut self, id: &str, body: &str) -> Result<Value> {
-        let v=self.call("Runtime.callFunctionOn",json!({"objectId":id,"functionDeclaration":format!("function(){{{body}}}"),"returnByValue":true})).await?;
+        let v = self
+            .call("Runtime.callFunctionOn", Self::element_params(id, body))
+            .await?;
+        Self::element_value(v)
+    }
+    fn element_value(v: Value) -> Result<Value> {
         ensure!(v["exceptionDetails"].is_null(), "element operation failed");
         Ok(v["result"]["value"].clone())
+    }
+    async fn press(&mut self, chord: &str) -> Result<()> {
+        let event = plan::key_event(chord).context("unsupported key")?;
+        for kind in ["keyDown", "keyUp"] {
+            self.call(
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type":kind,"key":event.key,"modifiers":event.modifiers,
+                    "windowsVirtualKeyCode":event.vk,
+                    "text":if kind=="keyDown"{event.text.as_str()}else{""}
+                }),
+            )
+            .await?;
+        }
+        Ok(())
     }
     async fn attempt(
         &mut self,
@@ -562,7 +625,11 @@ impl Page {
                 if ready != true {
                     return Ok(false);
                 }
-                self.call("Input.insertText", json!({"text":value})).await?;
+                if value.is_empty() {
+                    self.press("Backspace").await?;
+                } else {
+                    self.call("Input.insertText", json!({"text":value})).await?;
+                }
             }
             Press { key, .. } => {
                 if !id.is_empty()
@@ -573,17 +640,7 @@ impl Page {
                 {
                     return Ok(false);
                 }
-                let (vk, text) = plan::key_event(key).context("unsupported key")?;
-                for kind in ["keyDown", "keyUp"] {
-                    self.call(
-                        "Input.dispatchKeyEvent",
-                        json!({
-                            "type":kind,"key":if key=="Space"{" "}else{key},
-                            "windowsVirtualKeyCode":vk,"text":if kind=="keyDown"{text}else{""}
-                        }),
-                    )
-                    .await?;
-                }
+                self.press(key).await?;
             }
             Select { value, .. } => {
                 let js = format!(
@@ -646,6 +703,11 @@ impl Page {
             let result = timeout(Duration::from_millis(step.ms), self.execute(&step, cwd))
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("timeout after {} ms", step.ms)));
+            // Do not let a cleanup failure replace the original step failure.
+            let cleanup = self
+                .call("Runtime.releaseObjectGroup", json!({"objectGroup":"step"}))
+                .await;
+            let result = result.and_then(|path| cleanup.map(|_| path));
             let mut report = json!({"action":serde_json::to_value(&step.op)?["action"],"ms":start.elapsed().as_millis(),"ok":result.is_ok()});
             match result {
                 Ok(Some(p)) => report["screenshot"] = json!(p),
@@ -661,8 +723,6 @@ impl Page {
                     }
                 }
             }
-            self.call("Runtime.releaseObjectGroup", json!({"objectGroup":"step"}))
-                .await?;
             let ok = report["ok"] == true;
             reports.push(report);
             if !ok {

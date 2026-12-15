@@ -104,8 +104,33 @@ pub struct Step {
 fn default_timeout() -> u64 {
     5000
 }
-pub fn key_event(key: &str) -> Option<(u32, &str)> {
-    Some(match key {
+pub struct KeyEvent {
+    pub key: String,
+    pub vk: u32,
+    pub text: String,
+    pub modifiers: u8,
+}
+pub fn key_event(chord: &str) -> Option<KeyEvent> {
+    // CDP Input.dispatchKeyEvent modifier bits: Alt=1, Control=2, Meta=4, Shift=8.
+    let mut modifiers = 0;
+    let mut key = chord;
+    while key != "+"
+        && let Some((prefix, rest)) = key.split_once('+')
+    {
+        let bit = match prefix {
+            "Alt" => 1,
+            "Control" => 2,
+            "Meta" => 4,
+            "Shift" => 8,
+            _ => return None,
+        };
+        if modifiers & bit != 0 {
+            return None;
+        }
+        modifiers |= bit;
+        key = rest;
+    }
+    let (vk, text) = match key {
         "Enter" => (13, "\r"),
         "Tab" => (9, ""),
         "Escape" => (27, ""),
@@ -118,7 +143,46 @@ pub fn key_event(key: &str) -> Option<(u32, &str)> {
         "Space" => (32, " "),
         k if k.chars().count() == 1 => (k.to_ascii_uppercase().chars().next()? as u32, k),
         _ => return None,
+    };
+    let mut key = if key == "Space" { " " } else { key }.to_owned();
+    if modifiers != 0 && key.len() == 1 {
+        if modifiers & 8 != 0 {
+            key.make_ascii_uppercase()
+        } else {
+            key.make_ascii_lowercase()
+        }
+    }
+    let text = if modifiers & 7 != 0 {
+        String::new()
+    } else if modifiers & 8 != 0 {
+        text.to_ascii_uppercase()
+    } else {
+        text.to_owned()
+    };
+    Some(KeyEvent {
+        key,
+        vk,
+        text,
+        modifiers,
     })
+}
+#[test]
+fn keyboard_chords() {
+    for invalid in ["Control+", "Ctrl+Q", "Shift+Shift+A", "Meta+AB", "Alt++K"] {
+        assert!(key_event(invalid).is_none())
+    }
+    let event = key_event("Control+Shift+A").unwrap();
+    assert_eq!(
+        (
+            event.vk,
+            event.modifiers,
+            event.key.as_str(),
+            event.text.as_str()
+        ),
+        (65, 10, "A", "")
+    );
+    assert_eq!(key_event("+").unwrap().text, "+");
+    assert_eq!(key_event("Alt++").unwrap().modifiers, 1);
 }
 pub fn parse(data: &[u8], secrets: &mut template::Secrets) -> Result<Vec<Step>> {
     let mut value: Value = serde_json::from_slice(data)?;

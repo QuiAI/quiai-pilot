@@ -44,8 +44,13 @@ enum Action {
     Launch {
         #[arg(long)]
         url: Option<String>,
+        /// Executable and arguments. Use {port} to place the port explicitly
         #[arg(long)]
         cmd: Option<String>,
+        /// Pass the port via environment only, without appending a Chromium switch
+        #[arg(long, requires = "cmd")]
+        #[serde(default)]
+        port_env_only: bool,
         #[arg(long)]
         app: Option<PathBuf>,
         #[arg(long, requires = "url", conflicts_with = "headed")]
@@ -273,11 +278,35 @@ async fn handle(req: Request, sessions: Sessions) -> Result<Value> {
     }
 }
 const LIMIT: u64 = 8 << 20;
+fn daemon_lock(path: &std::path::Path) -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    file.try_lock()?;
+    Ok(file)
+}
+
+#[test]
+fn concurrent_daemon_lock_never_truncates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon.lock");
+    fs::write(&path, b"keep").unwrap();
+    let first = daemon_lock(&path).unwrap();
+    let err = daemon_lock(&path).unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<fs::TryLockError>(),
+        Some(fs::TryLockError::WouldBlock)
+    ));
+    drop(first);
+    assert_eq!(fs::read(&path).unwrap(), b"keep");
+    daemon_lock(&path).unwrap();
+}
 #[tokio::main(worker_threads = 2)]
 async fn daemon() -> Result<()> {
     let dir = cache()?;
-    let lock = fs::File::create(dir.join("daemon.lock"))?;
-    lock.try_lock()?;
+    let _lock = daemon_lock(&dir.join("daemon.lock"))?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let state = State {
         port: listener.local_addr()?.port(),

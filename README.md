@@ -14,12 +14,13 @@ echo '[{"action":"click","locator":"@e1"},{"action":"assertText","text":"Saved"}
 qpilot close --session SID --json
 ```
 
-Harness 使用说明见 [SKILL.md](SKILL.md)。每次调用只向 stdout 写一行 JSON。退出码 0 表示通过，1 表示步骤或断言失败，2 表示参数、会话或连接错误。计划执行到首个失败步骤即停止，报告包含各步 action、ms、ok，失败时附 error 和可用的 screenshot 路径。
+Harness 使用说明见 [SKILL.md](SKILL.md)。每次调用只向 stdout 写一行 JSON。退出码 0 表示通过，1 表示步骤或断言失败，2 表示参数、会话或连接错误。单次 CDP 调用超时（15 秒）在 run 中按步骤失败处理，连接断开则返回 2。计划执行到首个失败步骤即停止，报告包含各步 action、ms、ok，失败时附 error 和可用的 screenshot 路径。
 
 ## 启动和感知
 
 - `launch --url URL` 使用独立临时用户目录，默认 `--headless`，可选 `--headed`。先连接空白页，启用监听和 IPC 脚本后再导航。
-- `launch --app /path/to/executable` 或 `launch --cmd "electron ."` 同时传入调试端口参数和 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS，采集 stdout、stderr。cmd 按 shell 引号规则拆分，不运行管道或 shell 展开。Windows 路径优先用 app。使用前台进程，普通 HTTP 服务配合 --url。应用需要实际提供 CDP，Tauri 主要适用于 Windows WebView2，WKWebView 和 WebKitGTK 不提供 Chromium CDP。
+- `launch --app /path/to/executable` 或 `launch --cmd "electron ."` 默认追加 `--remote-debugging-port=端口`，同时设置 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 和 `QPILOT_CDP_PORT`，采集 stdout、stderr。cmd 按 shell 引号规则拆分，不运行管道或 shell 展开。Windows 路径优先用 app。使用前台进程，普通 HTTP 服务配合 --url。应用需要实际提供 CDP，Tauri 主要适用于 Windows WebView2，WKWebView 和 WebKitGTK 不提供 Chromium CDP。
+- 包装命令可指定传参位置。例如 `qpilot launch --cmd "npm run dev -- --remote-debugging-port={port}"` 会替换占位符，且不再追加参数。若程序读取 WebView2 参数或端口环境变量，可用 `qpilot launch --cmd "cargo tauri dev" --port-env-only`。两种模式互斥，启动的应用仍须在该端口提供 CDP。
 - `attach --port PORT` 只连接本机已有目标，不接管原进程或其日志。launch 和 attach 返回 sessionId、cdpPort 和 targets 数组，条目为 id、title、url。
 - inspect 和 run 可加 `--target ID`，默认选择首个页面。inspect 从 AX 树筛选可见交互控件，按角色、可访问名称忽略大小写过滤。每次最多 20 项，more 为 true 时用 --query 缩小范围。句柄属于该页面最近一次检查，文档切换后失效。
 - `close --session SID` 释放指定会话，`close --all` 释放同一 Daemon 的全部会话。托管程序用 Unix 进程组或 Windows Job Object 回收，主动脱离进程组的外部服务不受管理。
@@ -38,8 +39,8 @@ testid 匹配 data-testid，role 和 name 精确匹配。文本、URL、body 与
 | --- | --- |
 | navigate | url 为 HTTP(S) 地址，等待文档加载 |
 | click、hover、assertVisible | locator |
-| fill、select | locator、value。select 按原生 option 的值选择 |
-| press | key，可选 locator。支持单字符、Enter、Tab、Space、Escape、Backspace、Delete、四个方向键 |
+| fill、select | locator、value。fill 传空字符串时全选并按 Backspace 清空，select 按原生 option 的值选择 |
+| press | key，可选 locator。支持单字符、Enter、Tab、Space、Escape、Backspace、Delete、四个方向键。可用 Alt、Control、Meta、Shift 组合，如 `Control+A`、`Meta+K`、`Shift+Tab` |
 | upload | locator、path。直接调用 DOM.setFileInputFiles 设置一个本地文件，允许隐藏的文件输入框 |
 | wait | state 为 visible 或 hidden 时传 locator，为 text 时传 value 和可选 locator，为 url 时传 value |
 | assertText | text，可选 locator，默认检索页面正文 |
@@ -66,7 +67,7 @@ testid 匹配 data-testid，role 和 name 精确匹配。文本、URL、body 与
 ### 观察范围和隐私
 
 - 响应、帧和 IPC 调用从连接该目标起各保留最近 256 条，跨 run 和导航累计，断言不消费记录。日志每路保留最近 256 个完整行，超过 16 KiB 的行丢弃。需要区分重复请求时使用唯一标记或新会话。响应体受 Chromium 缓存保留期限限制。
-- Page.addScriptToEvaluateOnNewDocument 在新文档脚本前安装临时代理，现有页面也尝试即时安装。代理转发原调用，保留 this、返回值和异常。支持可写的 ipcRenderer、electron.ipcRenderer、electronAPI、__TAURI_INTERNALS__、__TAURI__.core、__TAURI__.tauri 等对象上的 invoke。无法追溯连接前的调用，也无法访问隔离世界、冻结的桥或仅模块内部可见的函数。不会自动重载已有页面或改写业务文件。
+- Page.addScriptToEvaluateOnNewDocument 在新文档脚本前安装临时代理，现有页面也尝试即时安装。代理转发原调用，保留 this、返回值和异常。支持可写的 ipcRenderer、electron.ipcRenderer、electronAPI、__TAURI_INTERNALS__、__TAURI__.core、__TAURI__.tauri 等对象上的 invoke。对被冻结的普通桥对象，若其引用允许替换，会临时使用带 invoke 代理的冻结副本，引用身份会变化。无法追溯连接前的调用，也无法访问隔离世界、不可替换的只读桥或仅模块内部可见的函数。此时可用 assertLog 检查已有日志。不会自动重载已有页面或改写业务文件。
 - 在调用 CLI 的环境中一次性展开 JSON 字符串里的 `${NAME}`。缺少变量返回 2。所有非空模板值及常见敏感环境变量的原文在日志和 JSON 摘要中脱敏。日志只在内存中匹配。不要把秘密写进命令参数或文件名。截图保留原始画面，编码或变形后的值无法保证脱敏。只运行可信计划。
 - Daemon 监听 127.0.0.1 随机端口，临时令牌写入用户缓存下 quiteer-pilot/state.json。运行环境须允许回环 TCP 和创建子进程。首次调用前可设置 QPILOT_CACHE（独立私有目录）、QPILOT_BROWSER（浏览器路径）、QPILOT_IDLE_SECS（空闲秒数，默认 300）。仅在可信隔离环境中且 Chromium 自身沙箱不可用时才考虑 QPILOT_NO_SANDBOX=1。
 

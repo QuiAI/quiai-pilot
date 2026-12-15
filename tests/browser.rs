@@ -55,11 +55,48 @@ fn serve(mut stream: TcpStream) {
     if BufReader::new(&stream).read_line(&mut line).is_err() {
         return;
     }
-    let (status, body) = if line.contains(" /probe?") {
+    let (status, body) = if line.contains(" /many ") {
+        (
+            "200 OK",
+            r#"<body><script>
+          for(let i=0;i<48;i++){
+             const b=document.createElement('button');
+             b.textContent='item'+i;
+             if(i%2===0)b.style.opacity=0;
+             document.body.appendChild(b);
+          }
+        </script>"#,
+        )
+    } else if line.contains(" /editing ") {
+        (
+            "200 OK",
+            r#"<link rel="icon" href="data:,">
+        <input id="first" value="original">
+        <textarea>original</textarea>
+        <div contenteditable="true">original</div>
+        <output></output>
+        <script>
+          const report = value => document.querySelector('output').textContent = value;
+          document.oninput = e => {
+            if (e.inputType === "deleteContentBackward" && !(e.target.value ?? e.target.textContent)) report(e.target.tagName+' cleared');
+          };
+          document.onkeydown = e => {
+            if(e.ctrlKey || e.metaKey || e.shiftKey) {
+              e.preventDefault();
+              report([e.ctrlKey,e.metaKey,e.shiftKey,e.key].join(','));
+            }
+          };
+        </script>"#,
+        )
+    } else if line.contains(" /probe?") {
         (
             "200 OK",
             r#"<link rel="icon" href="data:,">
         <script>
+        const api = Object.freeze({version:7,invoke(){return this===api}});
+        window.electronAPI = api;
+        if(!Object.isFrozen(window.electronAPI) || window.electronAPI.version !== 7 ||
+           !window.electronAPI.invoke("frozen-call")) throw Error("frozen bridge changed");
         window.electron = {ipcRenderer:{counter:0,invoke(channel,args){return ++this.counter}}};
         if(window.electron.ipcRenderer.invoke("load-user",{id:123})!==1)throw Error("bad receiver");
         window.__TAURI__ = {core:{invoke: async cmd=>cmd}};
@@ -200,7 +237,13 @@ fn managed_app_and_command() {
     let script = h.0.path().join("fixture");
     std::fs::write(&script,r#"#!/bin/sh
 set -eu
+case "${1:-}" in
+    via-env) test "$#" -eq 1; set -- "$WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS" ;;
+    via-placeholder) test "$#" -eq 2; set -- "--remote-debugging-port=$2" ;;
+esac
+test "$#" -eq 1
 test "$1" = "$WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+test "$1" = "--remote-debugging-port=$QPILOT_CDP_PORT"
 echo "$1" > injected
 echo "started fixture"
 echo "stderr fixture" >&2
@@ -212,8 +255,13 @@ if [ "${QPILOT_NO_SANDBOX:-}" = 1 ]; then set -- "$@" --no-sandbox; fi
 exec "$browser" "$@" --headless=new --no-first-run --disable-dev-shm-usage --user-data-dir="$PWD/profile-$$" about:blank
 "#).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    for mode in ["--cmd", "--app"] {
-        let launch = h.cli(&["launch", mode, "./fixture"], None, 0);
+    for args in [
+        &["launch", "--cmd", "./fixture"][..],
+        &["launch", "--app", "./fixture"],
+        &["launch", "--cmd", "./fixture via-placeholder {port}"],
+        &["launch", "--cmd", "./fixture via-env", "--port-env-only"],
+    ] {
+        let launch = h.cli(args, None, 0);
         let port = launch["cdpPort"].as_u64().unwrap() as u16;
         assert_eq!(
             std::fs::read_to_string(h.0.path().join("injected"))
@@ -265,6 +313,7 @@ fn observe_startup_upload_and_redact() {
       {"action":"assertWsFrame","direction":"received","contains":"reply"},
       {"action":"assertIpc","channel":"load-user","contains":"123"},
       {"action":"assertIpc","channel":"sync-data"},
+      {"action":"assertIpc","channel":"frozen-call"},
       {"action":"upload","locator":{"css":"input[type=file]"},"path":"${FILE_UNDER_TEST}"},
       {"action":"assertText","text":"fixture content"},
       {"action":"assertNoErrors"}
@@ -299,4 +348,127 @@ fn observe_startup_upload_and_redact() {
         assert!(!output.to_string().contains("secret-q12345"));
         assert!(output.to_string().contains("[REDACTED]"), "{output}");
     }
+}
+
+#[test]
+fn clear_fields_and_dispatch_chords() {
+    let h = Harness(tempfile::tempdir().unwrap());
+    let launch = h.cli(
+        &["launch", "--url", &format!("{}/editing", server())],
+        None,
+        0,
+    );
+    let id = launch["sessionId"].as_str().unwrap();
+    for (key, expect) in [
+        ("Control+A", "true,false,false,a"),
+        ("Meta+K", "false,true,false,k"),
+        ("Shift+Tab", "false,false,true,Tab"),
+    ] {
+        let steps = json!([
+            {"action":"press","locator":{"css":"#first"},"key":key},
+            {"action":"assertText","locator":{"css":"output"},"text":expect,"timeoutMs":1000}
+        ]);
+        h.cli(&["run", "--session", id, "--stdin"], Some(steps), 0);
+    }
+    for (css, tag) in [
+        ("#first", "INPUT"),
+        ("textarea", "TEXTAREA"),
+        ("[contenteditable]", "DIV"),
+    ] {
+        h.cli(&["run","--session",id,"--stdin"],Some(json!([
+          {"action":"fill","locator":{"css":css},"value":""},
+          {"action":"assertText","locator":{"css":"output"},"text":format!("{tag} cleared"),"timeoutMs":700}
+        ])),0);
+    }
+}
+
+#[test]
+fn paged_inspect_keeps_ax_order() {
+    let h = Harness(tempfile::tempdir().unwrap());
+    let launch = h.cli(&["launch", "--url", &format!("{}/many", server())], None, 0);
+    let id = launch["sessionId"].as_str().unwrap();
+    let page = h.cli(&["inspect", "--session", id], None, 0);
+    assert_eq!(page["more"], true);
+    for i in 1..=20 {
+        assert_eq!(
+            page["elements"][i - 1],
+            format!("@e{i} button item{}", i * 2 - 1)
+        );
+    }
+    let query = h.cli(&["inspect", "--session", id, "--query", "item43"], None, 0);
+    assert_eq!(query["elements"], json!(["@e1 button item43"]));
+}
+
+// Keep the transport open past the real 15 s CDP deadline. A shorter timeoutMs
+// would exercise the outer step timer instead and miss the regression.
+#[test]
+fn cdp_timeout_then_disconnect() {
+    use tokio_tungstenite::tungstenite::{Message, accept};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut http, _) = listener.accept().unwrap();
+        let mut request = BufReader::new(&http);
+        let mut line = String::new();
+        while request.read_line(&mut line).unwrap() > 0 && !line.ends_with("\r\n\r\n") {}
+        let body = json!([{"id":"test","title":"","url":"about:blank","type":"page",
+            "webSocketDebuggerUrl":format!("ws://{addr}/test")}])
+        .to_string();
+        write!(
+            http,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        drop(http);
+        let mut ws = accept(listener.accept().unwrap().0).unwrap();
+        let mut stalled = None;
+        loop {
+            let msg = ws.read().unwrap();
+            let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            let result = match req["method"].as_str().unwrap() {
+                "Page.addScriptToEvaluateOnNewDocument" => json!({"identifier":"test"}),
+                "Runtime.evaluate" if req["params"]["expression"] == "location.href" => {
+                    if stalled.is_some() {
+                        break;
+                    }
+                    stalled = Some(req["id"].clone());
+                    continue;
+                }
+                "Page.captureScreenshot" => {
+                    // A late response must not be mistaken for the screenshot.
+                    ws.send(Message::text(json!({"id":stalled,"result":{}}).to_string()))
+                        .unwrap();
+                    json!({"data":"YWJj"})
+                }
+                _ => json!({}),
+            };
+            ws.send(Message::text(
+                json!({"id":req["id"],"result":result}).to_string(),
+            ))
+            .unwrap();
+        }
+    });
+    let h = Harness(tempfile::tempdir().unwrap());
+    let launch = h.cli(&["attach", "--port", &addr.port().to_string()], None, 0);
+    let id = launch["sessionId"].as_str().unwrap();
+    let run = |code| {
+        h.cli(
+            &["run", "--session", id, "--stdin"],
+            Some(json!([{"action":"assertUrl","url":"test","timeoutMs":30000}])),
+            code,
+        )
+    };
+    let report = run(1);
+    let step = &report["steps"][0];
+    assert!(
+        step["error"].as_str().unwrap().contains("CDP timeout"),
+        "{report}"
+    );
+    assert_eq!(
+        std::fs::read(step["screenshot"].as_str().unwrap()).unwrap(),
+        b"abc"
+    );
+    assert_eq!(run(2)["error"], "CDP disconnected");
+    server.join().unwrap();
 }

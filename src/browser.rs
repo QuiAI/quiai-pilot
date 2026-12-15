@@ -134,6 +134,7 @@ pub async fn open(action: Action, cwd: &Path) -> Result<(Session, Value)> {
             url,
             app,
             cmd,
+            port_env_only,
             headed,
             ..
         } => {
@@ -141,6 +142,11 @@ pub async fn open(action: Action, cwd: &Path) -> Result<(Session, Value)> {
                 .local_addr()?
                 .port();
             let mut profile = None;
+            let placeholder = cmd.as_ref().is_some_and(|s| s.contains("{port}"));
+            ensure!(
+                !(port_env_only && placeholder),
+                "--port-env-only conflicts with {{port}}"
+            );
             let mut command = if let Some(url) = &url {
                 ensure!(
                     url.starts_with("http://") || url.starts_with("https://"),
@@ -165,15 +171,19 @@ pub async fn open(action: Action, cwd: &Path) -> Result<(Session, Value)> {
             } else if let Some(app) = app {
                 Command::new(cwd.join(app))
             } else {
-                let args = shell_words::split(&cmd.context("missing command")?)?;
+                let source = cmd.context("missing command")?;
+                let args = shell_words::split(&source.replace("{port}", &port.to_string()))?;
                 let mut cmd = Command::new(args.first().context("empty command")?);
                 cmd.args(&args[1..]);
                 cmd
             };
             let arg = format!("--remote-debugging-port={port}");
+            if !port_env_only && !placeholder {
+                command.arg(&arg);
+            }
             command
                 .current_dir(cwd)
-                .arg(&arg)
+                .env("QPILOT_CDP_PORT", port.to_string())
                 .env("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", &arg);
             if url.is_some() {
                 command.arg("about:blank");
