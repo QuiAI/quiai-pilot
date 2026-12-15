@@ -21,9 +21,9 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-          - os: macos-15
+          - os: macos-latest
             target: aarch64-apple-darwin
-          - os: macos-15
+          - os: macos-26-intel
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     env:
@@ -58,12 +58,7 @@ jobs:
           file="qpilot-$TARGET.tar.gz"
           tar -czf "dist/$file" -C "target/$TARGET/release" qpilot
           (cd dist && shasum -a 256 "$file" > SHA256SUMS.txt)
-          if [[ "$TARGET" == x86_64-apple-darwin ]]; then
-            lipo -verify_arch x86_64 "target/$TARGET/release/qpilot"
-            arch -x86_64 /bin/sh scripts/install.sh
-          else
-            sh scripts/install.sh
-          fi
+          sh scripts/install.sh
           "$QPILOT_INSTALL_DIR/qpilot" install-skill --dir skill
           cmp SKILL.md skill/SKILL.md
       - uses: actions/upload-artifact@v4
