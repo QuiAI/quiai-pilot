@@ -53,6 +53,9 @@ enum Action {
         #[arg(long)]
         force: bool,
     },
+    /// Keep one persistent connection to the daemon and process NDJSON commands
+    #[serde(skip)]
+    Repl,
     #[command(group=clap::ArgGroup::new("source").required(true).args(["url","cmd","app"]))]
     /// Start an isolated browser or a CDP-compatible executable
     Launch {
@@ -165,28 +168,9 @@ fn isolate_cli_pipes() -> io::Result<()> {
     }
     Ok(())
 }
-fn client(action: Action) -> Result<Value> {
-    let mut secrets = template::Secrets::default();
-    let steps = if let Action::Run { file, .. } = &action {
-        let data = if let Some(path) = file {
-            fs::read(path)?
-        } else {
-            let mut data = vec![];
-            std::io::Read::read_to_end(&mut io::stdin(), &mut data)?;
-            data
-        };
-        plan::parse(&data, &mut secrets)?
-    } else {
-        vec![]
-    };
-    let (mut stream, token) = match connect() {
-        Ok(pair) => pair,
-        Err(_) if matches!(action, Action::Sessions) => {
-            return Ok(json!({"ok":true,"sessions":[]}));
-        }
-        Err(_) if matches!(action, Action::Close { all: true, .. }) => {
-            return Ok(json!({"ok":true,"closed":0}));
-        }
+fn ensure_daemon() -> Result<(TcpStream, String)> {
+    match connect() {
+        Ok(pair) => Ok(pair),
         Err(_) => {
             let mut cmd = Command::new(env::current_exe()?);
             #[cfg(unix)]
@@ -209,7 +193,7 @@ fn client(action: Action) -> Result<Value> {
             let start = Instant::now();
             loop {
                 if let Ok(pair) = connect() {
-                    break pair;
+                    return Ok(pair);
                 }
                 if start.elapsed() > Duration::from_secs(3) {
                     bail!("daemon unavailable: {:?}", child.try_wait()?)
@@ -217,20 +201,113 @@ fn client(action: Action) -> Result<Value> {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
-    };
-    let mut data = serde_json::to_vec(&Request {
-        token,
-        action,
-        cwd: env::current_dir()?,
-        steps,
-        secrets,
-    })?;
+    }
+}
+fn exchange(
+    stream: &mut TcpStream,
+    reader: &mut io::BufReader<TcpStream>,
+    req: &Request,
+) -> Result<Value> {
+    let mut data = serde_json::to_vec(req)?;
     ensure!(data.len() < LIMIT as usize, "request too large");
     data.push(b'\n');
     stream.write_all(&data)?;
+    stream.flush()?;
     let mut line = String::new();
-    io::BufReader::new(stream).read_line(&mut line)?;
+    reader.read_line(&mut line)?;
     Ok(serde_json::from_str(&line)?)
+}
+#[derive(Deserialize)]
+struct ReplInput {
+    args: Vec<String>,
+    steps: Option<Value>,
+}
+fn repl() -> Result<()> {
+    let (mut stream, token) = ensure_daemon()?;
+    let mut reader = io::BufReader::new(stream.try_clone()?);
+    let mut out = io::stdout().lock();
+    for line in io::stdin().lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = (|| -> Result<Value> {
+            let input: ReplInput = serde_json::from_str(&line)?;
+            let cli = Cli::try_parse_from(std::iter::once("qpilot".to_owned()).chain(input.args))?;
+            match cli.action {
+                Action::Skill => Ok(json!({"ok":true,"skill":skill::TEXT})),
+                Action::InstallSkill { dir, force } => skill::install(dir, force),
+                Action::Repl => bail!("nested repl unsupported"),
+                action => {
+                    let mut secrets = template::Secrets::default();
+                    let steps = if let Action::Run { file, .. } = &action {
+                        let data = if let Some(raw) = input.steps {
+                            serde_json::to_vec(&raw)?
+                        } else if let Some(path) = file {
+                            fs::read(path)?
+                        } else {
+                            bail!("missing steps array for repl run")
+                        };
+                        plan::parse(&data, &mut secrets)?
+                    } else {
+                        vec![]
+                    };
+                    exchange(
+                        &mut stream,
+                        &mut reader,
+                        &Request {
+                            token: token.clone(),
+                            action,
+                            cwd: env::current_dir()?,
+                            steps,
+                            secrets,
+                        },
+                    )
+                }
+            }
+        })()
+        .unwrap_or_else(failure);
+        writeln!(out, "{reply}")?;
+        out.flush()?;
+    }
+    Ok(())
+}
+fn client(action: Action) -> Result<Value> {
+    let mut secrets = template::Secrets::default();
+    let steps = if let Action::Run { file, .. } = &action {
+        let data = if let Some(path) = file {
+            fs::read(path)?
+        } else {
+            let mut data = vec![];
+            std::io::Read::read_to_end(&mut io::stdin(), &mut data)?;
+            data
+        };
+        plan::parse(&data, &mut secrets)?
+    } else {
+        vec![]
+    };
+    let (mut stream, token) = match connect() {
+        Ok(pair) => pair,
+        Err(_) if matches!(action, Action::Sessions) => {
+            return Ok(json!({"ok":true,"sessions":[]}));
+        }
+        Err(_) if matches!(action, Action::Close { all: true, .. }) => {
+            return Ok(json!({"ok":true,"closed":0}));
+        }
+        Err(_) => ensure_daemon()?,
+    };
+    let mut reader = io::BufReader::new(stream.try_clone()?);
+    exchange(
+        &mut stream,
+        &mut reader,
+        &Request {
+            token,
+            action,
+            cwd: env::current_dir()?,
+            steps,
+            secrets,
+        },
+    )
 }
 fn failure(e: anyhow::Error) -> Value {
     json!({"ok":false,"error":format!("{e:#}")})
@@ -262,6 +339,13 @@ fn main() {
             Action::InstallSkill { dir, force } => {
                 skill::install(dir, force).unwrap_or_else(failure)
             }
+            Action::Repl => {
+                if let Err(e) = repl() {
+                    println!("{}", failure(e));
+                    std::process::exit(2);
+                }
+                return;
+            }
             other => client(other).unwrap_or_else(failure),
         },
         Err(e) if e.use_stderr() && env::args_os().any(|a| a == "--json") => failure(e.into()),
@@ -273,7 +357,7 @@ fn main() {
 type Sessions = Arc<Mutex<HashMap<String, Arc<Mutex<Option<browser::Session>>>>>>;
 async fn handle(req: Request, sessions: Sessions) -> Result<Value> {
     match req.action {
-        Action::Skill | Action::InstallSkill { .. } => bail!("local command"),
+        Action::Skill | Action::InstallSkill { .. } | Action::Repl => bail!("local command"),
         a @ (Action::Launch { .. } | Action::Attach { .. }) => {
             let (session, targets) = browser::open(a, &req.cwd).await?;
             let id = Uuid::new_v4().simple().to_string();
@@ -457,14 +541,26 @@ async fn daemon() -> Result<()> {
     Ok(())
 }
 async fn serve(mut socket: tokio::net::TcpStream, token: String, map: Sessions) -> Result<()> {
-    let mut line = String::new();
-    let mut reader = tokio::io::BufReader::new((&mut socket).take(LIMIT));
-    timeout(Duration::from_secs(5), reader.read_line(&mut line)).await??;
-    let req: Request = serde_json::from_str(&line)?;
-    ensure!(req.token == token, "invalid token");
-    let reply = handle(req, map).await.unwrap_or_else(failure);
-    socket.write_all(format!("{reply}\n").as_bytes()).await?;
-    Ok(())
+    let (read_half, mut write_half) = socket.split();
+    let mut reader = tokio::io::BufReader::new(read_half);
+    let mut first = true;
+    loop {
+        let mut line = String::new();
+        let read = (&mut reader).take(LIMIT).read_line(&mut line);
+        let n = if first {
+            first = false;
+            timeout(Duration::from_secs(5), read).await??
+        } else {
+            read.await?
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        let req: Request = serde_json::from_str(&line)?;
+        ensure!(req.token == token, "invalid token");
+        let reply = handle(req, map.clone()).await.unwrap_or_else(failure);
+        write_half.write_all(format!("{reply}\n").as_bytes()).await?;
+    }
 }
 #[test]
 fn exit_codes() {
