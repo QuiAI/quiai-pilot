@@ -36,7 +36,8 @@ async fn list(port: u16) -> Result<Vec<Target>> {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(1)))
+            .timeout_connect(Some(Duration::from_millis(150)))
+            .timeout_global(Some(Duration::from_millis(500)))
             .build()
             .into();
         let bytes = agent
