@@ -176,11 +176,16 @@ impl Page {
         for domain in ["Page", "Runtime", "Network"] {
             page.call(&format!("{domain}.enable"), json!({})).await?;
         }
-        page.call(
-            "Page.setDownloadBehavior",
-            json!({"behavior":"allow","downloadPath":std::env::temp_dir(),"eventsEnabled":true}),
-        )
-        .await?;
+       if let Ok(dir) = cache() {
+           let dl = dir.join("downloads");
+           let _ = fs::create_dir_all(&dl);
+           let _ = page
+                .call(
+                   "Page.setDownloadBehavior",
+                   json!({"behavior":"allow","downloadPath":dl}),
+                   )
+               .await;
+       }
         page.call("Runtime.addBinding", json!({"name":page.binding}))
             .await?;
         let source = include_str!("invoke.js").replace("__BINDING__", &page.binding);
@@ -770,19 +775,18 @@ impl Page {
                         return Err(e);
                     }
                     report["error"] = json!(short(&self.context.mask(&e.to_string()), 600));
-                    if let Ok(Ok(url)) =
-                        timeout(Duration::from_millis(300), self.eval("location.href")).await
-                        && let Some(u) = url.as_str()
-                    {
-                        report["url"] = json!(short(&self.context.mask(u), 512));
-                    }
-                    let recent: Vec<String> = {
-                        let errs = &self.history.lock().unwrap().errors;
-                        errs.iter().rev().take(3).rev().cloned().collect()
-                    };
-                    if !recent.is_empty() {
-                        report["recentErrors"] = json!(recent);
-                    }
+                  let (url, recent) = {
+                      let trace = self.history.lock().unwrap();
+                      let recent: Vec<String> =
+                           trace.errors.iter().rev().take(3).rev().cloned().collect();
+                      (trace.url.clone(), recent)
+                      };
+                   if !url.is_empty() {
+                       report["url"] = json!(self.context.mask(&url));
+                   }
+                   if !recent.is_empty() {
+                       report["recentErrors"] = json!(recent);
+                   }
                     match self.capture(cwd, None).await {
                         Ok(p) => report["screenshot"] = json!(p),
                         Err(err) => report["screenshotError"] = json!(err.to_string()),
