@@ -138,6 +138,7 @@ pub struct History {
     pub errors: Vec<String>,
     sockets: HashMap<String, String>,
     pub dialog_open: bool,
+    pub url: String,
     pub loader: String,
 }
 impl History {
@@ -148,6 +149,12 @@ impl History {
         match method {
             "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
                 self.loader = p["frame"]["loaderId"].as_str().unwrap_or("").into();
+                self.url = short(p["frame"]["url"].as_str().unwrap_or(""), 512);
+            }
+            "Page.navigatedWithinDocument" => {
+                if let Some(u) = p["url"].as_str() {
+                   self.url = short(u, 512);
+                }
             }
             "Page.javascriptDialogOpening" => {
                 self.dialog_open = true;
