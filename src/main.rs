@@ -429,10 +429,10 @@ async fn handle(req: Request, sessions: Sessions) -> Result<Value> {
             }
             Ok(json!({"ok":true,"closed":items.len()}))
         }
-        ref action @ (Action::Inspect { ref session, .. } 
-       | Action::Run { ref session, .. }
-       | Action::Targets { ref session }
-       | Action::Logs { ref session, .. }) => {
+        ref action @ (Action::Inspect { ref session, .. }
+            | Action::Run { ref session, .. }
+            | Action::Targets { ref session }
+            | Action::Logs { ref session, .. }) => {
             let item = sessions
                 .lock()
                 .await
@@ -463,7 +463,7 @@ async fn handle(req: Request, sessions: Sessions) -> Result<Value> {
                             .await?
                             .run(req.steps, &req.cwd)
                             .await
-                    } 
+                    }
                     Action::Targets { .. } => {
                         let targets = active.targets().await?;
                         Ok(json!({"ok":true,"sessionId":session,"targets":targets}))
