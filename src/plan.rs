@@ -91,6 +91,18 @@ pub enum ActionKind {
         contains: String,
     },
     AssertNoErrors,
+    HandleDialog {
+        #[serde(default = "default_true")]
+        accept: bool,
+        #[serde(rename = "promptText")]
+        prompt_text: Option<String>,
+    },
+    AssertDownload {
+        filename: Option<String>,
+        url: Option<String>,
+        #[serde(default = "default_true")]
+        completed: bool,
+    },
     Screenshot {
         path: Option<PathBuf>,
     },
@@ -104,6 +116,9 @@ pub struct Step {
 }
 fn default_timeout() -> u64 {
     5000
+}
+fn default_true() -> bool {
+    true
 }
 pub struct KeyEvent {
     pub key: String,
@@ -231,6 +246,10 @@ pub fn parse(data: &[u8], secrets: &mut template::Secrets) -> Result<Vec<Step>> 
             }
             AssertWsFrame { contains, .. } | AssertLog { contains, .. } => !contains.is_empty(),
             AssertIpc { channel, .. } => !channel.is_empty(),
+            AssertDownload { filename, url, .. } => {
+                filename.as_ref().is_none_or(|s| !s.is_empty())
+                    && url.as_ref().is_none_or(|s| !s.is_empty())
+            }
             Press { key, .. } => key_event(key).is_some(),
             AssertUrl { url } => !url.is_empty(),
             AssertText { text, .. } => !text.is_empty(),
@@ -303,4 +322,8 @@ fn validation() {
     }
     assert!(parse(br#"[{"action":"click","locator":{"role":"button","name":"Go"}},{"action":"wait","state":"url","value":"ok"}]"#).is_ok());
     assert!(parse(br#"[{"action":"upload","locator":"@e1","paths":["a.txt","b.txt"]}]"#).is_ok());
+    assert!(
+        parse(br#"[{"action":"handleDialog"},{"action":"assertDownload","filename":".pdf"}]"#)
+            .is_ok()
+    );
 }
