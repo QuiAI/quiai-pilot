@@ -721,7 +721,7 @@ impl Page {
                 Err(e) if Self::stale_node(&e) => {}
                 Err(e) => return Err(e),
             }
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
         }
     }
     pub async fn run(&mut self, steps: Vec<Step>, cwd: &Path) -> Result<Value> {
@@ -731,11 +731,6 @@ impl Page {
             let result = timeout(Duration::from_millis(step.ms), self.execute(&step, cwd))
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("timeout after {} ms", step.ms)));
-            // Do not let a cleanup failure replace the original step failure.
-            let cleanup = self
-                .call("Runtime.releaseObjectGroup", json!({"objectGroup":"step"}))
-                .await;
-            let result = result.and_then(|path| cleanup.map(|_| path));
             let mut report = json!({"action":serde_json::to_value(&step.op)?["action"],"ms":start.elapsed().as_millis(),"ok":result.is_ok()});
             match result {
                 Ok(Some(p)) => report["screenshot"] = json!(p),
@@ -754,9 +749,14 @@ impl Page {
             let ok = report["ok"] == true;
             reports.push(report);
             if !ok {
+                let _ = self
+                    .call("Runtime.releaseObjectGroup", json!({"objectGroup":"step"}))
+                    .await;
                 return Ok(json!({"ok":false,"steps":reports}));
             }
         }
+        self.call("Runtime.releaseObjectGroup", json!({"objectGroup":"step"}))
+            .await?;
         Ok(json!({"ok":true,"steps":reports}))
     }
 }
