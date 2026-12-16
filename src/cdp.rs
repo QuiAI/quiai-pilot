@@ -176,16 +176,16 @@ impl Page {
         for domain in ["Page", "Runtime", "Network"] {
             page.call(&format!("{domain}.enable"), json!({})).await?;
         }
-       if let Ok(dir) = cache() {
-           let dl = dir.join("downloads");
-           let _ = fs::create_dir_all(&dl);
-           let _ = page
+        if let Ok(dir) = cache() {
+            let dl = dir.join("downloads");
+            let _ = fs::create_dir_all(&dl);
+            let _ = page
                 .call(
-                   "Page.setDownloadBehavior",
-                   json!({"behavior":"allow","downloadPath":dl}),
-                   )
-               .await;
-       }
+                    "Page.setDownloadBehavior",
+                    json!({"behavior":"allow","downloadPath":dl}),
+                )
+                .await;
+        }
         page.call("Runtime.addBinding", json!({"name":page.binding}))
             .await?;
         let source = include_str!("invoke.js").replace("__BINDING__", &page.binding);
@@ -544,7 +544,7 @@ impl Page {
                     ensure!(
                         files.iter().all(|f| f.is_file()),
                         "upload file does not exist"
-                    );
+                 );
                     self.call(
                         "DOM.setFileInputFiles",
                         json!({"objectId":id,"files":files}),
@@ -715,7 +715,7 @@ impl Page {
                     return true;
                 "#,
                     json!(value)
-                );
+                    );
                 return Ok(self.element(&id, &js).await? == true);
             }
             _ => {}
@@ -775,18 +775,18 @@ impl Page {
                         return Err(e);
                     }
                     report["error"] = json!(short(&self.context.mask(&e.to_string()), 600));
-                  let (url, recent) = {
-                      let trace = self.history.lock().unwrap();
-                      let recent: Vec<String> =
-                           trace.errors.iter().rev().take(3).rev().cloned().collect();
-                      (trace.url.clone(), recent)
-                      };
-                   if !url.is_empty() {
-                       report["url"] = json!(self.context.mask(&url));
-                   }
-                   if !recent.is_empty() {
-                       report["recentErrors"] = json!(recent);
-                   }
+                    let (url, recent) = {
+                        let trace = self.history.lock().unwrap();
+                        let recent: Vec<String> =
+                            trace.errors.iter().rev().take(3).rev().cloned().collect();
+                        (trace.url.clone(), recent)
+                    };
+                    if !url.is_empty() {
+                        report["url"] = json!(self.context.mask(&url));
+                    }
+                    if !recent.is_empty() {
+                        report["recentErrors"] = json!(recent);
+                    }
                     match self.capture(cwd, None).await {
                         Ok(p) => report["screenshot"] = json!(p),
                         Err(err) => report["screenshotError"] = json!(err.to_string()),
