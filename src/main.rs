@@ -416,7 +416,12 @@ async fn handle(req: Request, sessions: Sessions) -> Result<Value> {
             context.register(req.secrets);
             let result: Result<Value> = async {
                 match action {
-                    Action::Inspect { target, query, scope, .. } => {
+                    Action::Inspect {
+                        target,
+                        query,
+                        scope,
+                        ..
+                    } => {
                         active
                             .page(target.clone())
                             .await?
