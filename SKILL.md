@@ -5,6 +5,7 @@ description: 在需要验收本地 Web、Electron 或 WebView2 行为时被动�
 
 禁止要求用户手动开启调试端口，禁止临时修改业务代码埋点。只操作授权的本地应用。
 需要排查环境时可先离线运行 `qpilot doctor --json`。
+在 REPL 外用 `qpilot upgrade --check --json` 只检查更新。用户要求升级并覆盖默认 Skill 时用 `qpilot upgrade --with-skill`。
 
 1. Web 服务就绪后执行 `qpilot launch --url http://127.0.0.1:3000 --json`。
    桌面应用用 `qpilot launch --app /path/to/executable --json` 或 `qpilot launch --cmd "electron ." --json`。

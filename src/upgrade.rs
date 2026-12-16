@@ -1,0 +1,155 @@
+//! Local self-update. Use the platform HTTPS client and the same checked
+//! installers as a fresh install, even when no source checkout is present.
+use crate::skill;
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{env, process::Command};
+
+const API: &str = "https://api.github.com/repos/TaiAiAc/quiteer-pilot/releases/latest";
+const CURRENT: &str = env!("CARGO_PKG_VERSION");
+
+fn normalize_tag(tag: &str) -> &str {
+    let tag = tag.trim();
+    tag.strip_prefix('v').unwrap_or(tag)
+}
+
+// Compare stable release components numerically. Never downgrade a newer build.
+fn version(s: &str) -> Result<[u64; 3]> {
+    let mut parts = s.split('.');
+    let mut numbers = [0; 3];
+    for number in &mut numbers {
+        *number = parts
+            .next()
+            .and_then(|p| p.parse().ok())
+            .context("expected a stable x.y.z release version")?;
+    }
+    ensure!(
+        parts.next().is_none(),
+        "expected a stable x.y.z release version"
+    );
+    Ok(numbers)
+}
+
+// Keep child progress and diagnostics out of the CLI's single JSON response.
+fn output(cmd: &mut Command, operation: &str) -> Result<Vec<u8>> {
+    let result = cmd
+        .output()
+        .with_context(|| format!("could not start {operation}"))?;
+    ensure!(
+        result.status.success(),
+        "{operation} failed ({}): {}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr)
+            .trim()
+            .chars()
+            .take(500)
+            .collect::<String>()
+    );
+    Ok(result.stdout)
+}
+
+#[cfg(windows)]
+fn powershell() -> Command {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command"]);
+    cmd
+}
+
+fn fetch_latest_tag() -> Result<String> {
+    #[cfg(windows)]
+    let bytes = output(powershell().arg(format!(
+        "$ErrorActionPreference='Stop'; Invoke-RestMethod -Uri '{API}' -TimeoutSec 30 | Select-Object tag_name | ConvertTo-Json -Compress"
+    )), "GitHub release query")?;
+    #[cfg(unix)]
+    let bytes = output(
+        Command::new("curl").args(["-fsSL", "--max-time", "30", API]),
+        "GitHub release query",
+    )?;
+
+    let release: Value =
+        serde_json::from_slice(&bytes).context("invalid GitHub release response")?;
+    let tag = release["tag_name"]
+        .as_str()
+        .context("release missing tag_name")?;
+    Ok(normalize_tag(tag).to_owned())
+}
+
+fn install(latest: &str, with_skill: bool) -> Result<bool> {
+    let exe = env::current_exe()?;
+    let dir = exe.parent().context("executable has no parent directory")?;
+    let installed = dir.join(format!("qpilot{}", env::consts::EXE_SUFFIX));
+
+    #[cfg(windows)]
+    let mut cmd = powershell();
+    #[cfg(windows)]
+    cmd.arg(include_str!("../scripts/install.ps1"));
+    #[cfg(unix)]
+    let mut cmd = Command::new("sh");
+    #[cfg(unix)]
+    cmd.args(["-c", include_str!("../scripts/install.sh")]);
+
+    output(
+        cmd.env("QPILOT_INSTALL_DIR", dir)
+            .env_remove("QPILOT_RELEASE_DIR"),
+        "qpilot installer",
+    )?;
+    let banner = output(
+        Command::new(&installed).arg("--version"),
+        "installed qpilot",
+    )?;
+    ensure!(
+        String::from_utf8_lossy(&banner).split_whitespace().last() == Some(latest),
+        "installed version does not match GitHub release {latest}"
+    );
+    if !with_skill {
+        return Ok(false);
+    }
+    // This process still contains the old SKILL.md after the executable is replaced.
+    let bytes = output(
+        Command::new(&installed).args(["install-skill", "--force"]),
+        "new qpilot install-skill",
+    )
+    .context("qpilot upgraded but Skill refresh failed")?;
+    let report: Value = serde_json::from_slice(&bytes)?;
+    report["changed"]
+        .as_bool()
+        .context("invalid install-skill response")
+}
+
+pub fn run(check: bool, with_skill: bool) -> Result<Value> {
+    let latest = fetch_latest_tag()?;
+    let up_to_date = version(CURRENT)? >= version(&latest)?;
+    let upgraded = !check && !up_to_date;
+    let skill_updated = if upgraded {
+        install(&latest, with_skill)?
+    } else if !check && with_skill {
+        skill::install(None, true)?["changed"] == true
+    } else {
+        false
+    };
+    Ok(json!({
+        "ok":true,"current":CURRENT,"latest":latest,"upToDate":up_to_date || upgraded,
+        "upgraded":upgraded,"skillUpdated":skill_updated
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_tag() {
+        assert_eq!(super::normalize_tag(" v0.3.0\r\n"), "0.3.0");
+        assert_eq!(super::normalize_tag("1.2.3"), "1.2.3");
+        assert_eq!(super::normalize_tag("v1.2.3-rc.1"), "1.2.3-rc.1");
+        assert_eq!(super::normalize_tag("release-v1"), "release-v1");
+    }
+
+    #[test]
+    fn stable_versions_are_ordered_numerically() {
+        assert!(version("0.10.0").unwrap() > version("0.9.9").unwrap());
+        for invalid in ["", "1.2", "1.2.3.4", "not-a-tag"] {
+            assert!(version(invalid).is_err());
+        }
+    }
+}

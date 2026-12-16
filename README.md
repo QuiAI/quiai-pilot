@@ -24,6 +24,8 @@ irm https://raw.githubusercontent.com/TaiAiAc/quiteer-pilot/main/scripts/install
 
 默认安装到 `%LOCALAPPDATA%\Programs\qpilot` 并加入用户 PATH。两套脚本均可用环境变量 `QPILOT_INSTALL_DIR` 指定目录，指定后自行配置 PATH。离线安装时把对应归档和 SHA256SUMS.txt 放在同一目录，设置 `QPILOT_RELEASE_DIR` 指向该目录后运行本地脚本。
 
+运行 `qpilot upgrade --check --json` 只检查最新正式版，运行 `qpilot upgrade --with-skill` 原地升级并覆盖默认目录的 Skill，已是最新版时也会刷新 Skill。
+
 ### 使用 Cargo
 
 已安装稳定版 Rust 时，可从 GitHub 全局安装。
