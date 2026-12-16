@@ -233,7 +233,8 @@ fn repl() -> Result<()> {
         }
         let reply = (|| -> Result<Value> {
             let input: ReplInput = serde_json::from_str(&line)?;
-            let cli = Cli::try_parse_from(std::iter::once("qpilot".to_owned()).chain(input.args))?;
+            let argv = std::iter::once("qpilot".to_owned()).chain(input.args);
+            let cli = Cli::try_parse_from(argv)?;
             match cli.action {
                 Action::Skill => Ok(json!({"ok":true,"skill":skill::TEXT})),
                 Action::InstallSkill { dir, force } => skill::install(dir, force),
