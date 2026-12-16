@@ -153,7 +153,7 @@ impl History {
             }
             "Page.navigatedWithinDocument" => {
                 if let Some(u) = p["url"].as_str() {
-                   self.url = short(u, 512);
+                    self.url = short(u, 512);
                 }
             }
             "Page.javascriptDialogOpening" => {
