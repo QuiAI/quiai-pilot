@@ -85,6 +85,31 @@ impl ContextData {
                 && lines.iter().any(|line| line.contains(&needle))
         })
     }
+    pub fn dump(&self, stream: Option<Stream>, tail: usize) -> Value {
+        let data = self.0.lock().unwrap();
+        let clean = |lines: &VecDeque<String>| -> Vec<String> {
+            let skip = lines.len().saturating_sub(tail);
+            lines
+                .iter()
+                .skip(skip)
+                .map(|line| {
+                    let masked = data
+                        .aliases
+                        .iter()
+                        .fold(line.clone(), |s, (_, alias)| s.replace(alias, "[REDACTED]"));
+                    data.secrets.mask(&masked)
+                })
+                .collect()
+        };
+        match stream {
+            Some(Stream::Stdout) => json!({"stdout": clean(&data.logs[0])}),
+            Some(Stream::Stderr) => json!({"stderr": clean(&data.logs[1])}),
+            None => json!({
+                "stdout": clean(&data.logs[0]),
+                "stderr": clean(&data.logs[1]),
+            }),
+        }
+    }
 }
 fn push<T>(q: &mut VecDeque<T>, item: T) {
     if q.len() == 256 {
@@ -225,5 +250,12 @@ fn both_streams_are_redacted() {
             .iter()
             .flatten()
             .any(|s| s.contains("my-secret"))
+    );
+    let dumped = ctx.dump(None, 10);
+    assert_eq!(dumped["stdout"], json!(["start [REDACTED]"]));
+    assert_eq!(dumped["stderr"], json!(["end [REDACTED]"]));
+    assert_eq!(
+        ctx.dump(Some(Stream::Stderr), 1)["stderr"],
+        json!(["end [REDACTED]"])
     );
 }

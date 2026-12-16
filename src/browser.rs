@@ -66,6 +66,9 @@ impl Session {
         self.pages.clear();
         self._owned.take();
     }
+    pub async fn targets(&self) -> Result<Value> {
+        Ok(serde_json::to_value(list(self.port).await?)?)
+    }
     pub async fn page(&mut self, target: Option<String>) -> Result<&mut Page> {
         let id = target.unwrap_or_else(|| self.default.clone());
         if !self.pages.contains_key(&id) {
@@ -125,6 +128,26 @@ fn browser() -> Result<PathBuf> {
         }
     }
     bail!("Chrome/Edge/Chromium unavailable; set QPILOT_BROWSER")
+}
+pub fn doctor(daemon_running: bool, cache_dir: Option<&Path>) -> Value {
+    let (browser_path, browser_error) = match browser() {
+        Ok(p) => (Some(p.display().to_string()), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    let webview2_env = env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": env::consts::OS,
+        "arch": env::consts::ARCH,
+        "browser": browser_path,
+        "browserError": browser_error,
+        "daemonRunning": daemon_running,
+        "cacheDir": cache_dir.map(|p| p.display().to_string()),
+        "webview2Env": webview2_env,
+    })
 }
 pub async fn open(action: Action, cwd: &Path) -> Result<(Session, Value)> {
     let context = ContextData::default();

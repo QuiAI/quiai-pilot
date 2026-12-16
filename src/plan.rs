@@ -14,7 +14,7 @@ pub enum Direction {
     Sent,
     Received,
 }
-#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Stream {
     Stdout,
