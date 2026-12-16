@@ -88,6 +88,8 @@ enum Action {
         target: Option<String>,
         #[arg(long)]
         query: Option<String>,
+        #[arg(long)]
+        scope: Option<String>,
     },
     #[command(group=clap::ArgGroup::new("input").required(true).args(["file","stdin"]))]
     /// Execute a JSON array from a file or stdin, stopping at the first failure
@@ -414,11 +416,11 @@ async fn handle(req: Request, sessions: Sessions) -> Result<Value> {
             context.register(req.secrets);
             let result: Result<Value> = async {
                 match action {
-                    Action::Inspect { target, query, .. } => {
+                    Action::Inspect { target, query, scope, .. } => {
                         active
                             .page(target.clone())
                             .await?
-                            .inspect(query.clone())
+                            .inspect(query.clone(), scope.clone())
                             .await
                     }
                     Action::Run { target, .. } => {
