@@ -56,16 +56,19 @@ echo '[{"action":"click","locator":"@e1"},{"action":"assertText","text":"Saved"}
 qpilot close --session SID --json
 ```
 
-Harness 使用说明见 [SKILL.md](SKILL.md)。除 `qpilot skill` 的 Markdown 输出外，操作命令向 stdout 写一行 JSON。退出码 0 表示通过，1 表示步骤或断言失败，2 表示参数、会话或连接错误。单次 CDP 调用超时（15 秒）在 run 中按步骤失败处理，连接断开则返回 2。计划执行到首个失败步骤即停止，报告包含各步 action、ms、ok，失败时附 error 和可用的 screenshot 路径。
+Harness 使用说明见 [SKILL.md](SKILL.md)。除 `qpilot skill` 的 Markdown 输出外，操作命令向 stdout 写一行 JSON。退出码 0 表示通过，1 表示步骤或断言失败，2 表示参数、会话或连接错误。单次 CDP 调用超时（15 秒）在 run 中按步骤失败处理，连接断开则返回 2。计划执行到首个失败步骤即停止，报告包含各步 action、ms、ok，失败时除 `error` 和可用的 `screenshot` 路径外，还自动附带脱敏后的当前 `url` 与最近最多 3 条 `recentErrors`。
 
 ## 启动和感知
 
+- `qpilot targets --session SID --json` 实时刷新会话下所有活跃 `page`/`webview` 目标；`qpilot logs --session SID [--stream stdout|stderr] [--tail 50] --json` 读取脱敏进程日志缓冲。
+- `qpilot doctor --json` 免启动 Daemon 自检浏览器、版本、缓存目录、Daemon 状态与 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`。
+- `qpilot repl`：保持单条回环长连接，逐行读取 NDJSON（`{"args":[...],"steps":[...]}`）并逐行返回 JSON，适合 AI 边观察边决策的探索式操作。
 - `launch --url URL` 使用独立临时用户目录，默认 `--headless`，可选 `--headed`。先连接空白页，启用监听和 IPC 脚本后再导航。
 - `launch --app /path/to/executable` 或 `launch --cmd "electron ."` 默认追加 `--remote-debugging-port=端口`，同时设置 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 和 `QPILOT_CDP_PORT`，采集 stdout、stderr。cmd 按 shell 引号规则拆分，不运行管道或 shell 展开。Windows 路径优先用 app。使用前台进程，普通 HTTP 服务配合 --url。应用需要实际提供 CDP，Tauri 主要适用于 Windows WebView2，WKWebView 和 WebKitGTK 不提供 Chromium CDP。
 - 包装命令可指定传参位置。例如 `qpilot launch --cmd "npm run dev -- --remote-debugging-port={port}"` 会替换占位符，且不再追加参数。若程序读取 WebView2 参数或端口环境变量，可用 `qpilot launch --cmd "cargo tauri dev" --port-env-only`。两种模式互斥，启动的应用仍须在该端口提供 CDP。
 - `attach --port PORT` 只连接本机已有目标，不接管原进程或其日志。launch 和 attach 返回 sessionId、cdpPort 和 targets 数组，条目为 id、title、url。
 - `qpilot sessions --json` 列出当前 Daemon 持有的会话。`sessions` 数组按 `sessionId` 排序，每项仅含 `sessionId` 和 `cdpPort`。连接不到 Daemon 时返回 `{"ok":true,"sessions":[]}`，不会启动新进程。
-- inspect 和 run 可加 `--target ID`，默认选择首个页面。inspect 从 AX 树筛选可见交互控件，按角色、可访问名称忽略大小写过滤。每次最多 20 项，more 为 true 时用 --query 缩小范围。句柄属于该页面最近一次检查，文档切换后失效。
+- inspect 和 run 可加 `--target ID`，默认选择首个页面。inspect 通过单次页面 JS 评估筛选可见交互控件并穿透 open Shadow DOM，支持 `--query` 与 `--scope <css>` 局部限定，对禁用/选中控件按需附加 `[disabled]`/`[checked]` 标记（每次最多 20 项，more 为 true 时可用 `--query` 或 `--scope` 缩小范围）。句柄属于该页面最近一次检查，文档切换后失效。
 - `close --session SID` 释放指定会话，`close --all` 释放同一 Daemon 的全部会话。托管程序用 Unix 进程组或 Windows Job Object 回收，主动脱离进程组的外部服务不受管理。
 
 ## 计划格式
@@ -94,6 +97,8 @@ testid 匹配 data-testid，role 和 name 精确匹配。文本定位、文本�
 | assertWsFrame | direction 为 sent 或 received，contains 匹配帧内容，可选 url。二进制帧按 CDP 的 Base64 表示匹配 |
 | assertIpc | channel 精确匹配 invoke 首个参数，可选 contains 匹配其余参数的 JSON |
 | assertLog | contains，可选 stream 为 stdout 或 stderr，默认任一路 |
+| handleDialog | 可选 accept（默认 true）与 promptText。等待并接管 alert、confirm 或 prompt 原生弹窗 |
+| assertDownload | 可选 filename、url 与 completed（默认 true）。按子串匹配建议文件名或下载地址，校验下载完成 |
 | screenshot | 可选 path，扩展名 png、jpg 或 jpeg。相对路径基于调用目录。默认及失败截图为用户缓存中的唯一 JPEG |
 
 ### 下拉选择和多文件上传
