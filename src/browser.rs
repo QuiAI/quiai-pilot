@@ -82,7 +82,7 @@ impl Session {
     }
 }
 fn browser() -> Result<PathBuf> {
-    if let Some(p) = env::var_os("QPILOT_BROWSER") {
+    if let Some(p) = env::var_os("QPILOT_BROWSER").filter(|p| !p.is_empty()) {
         return Ok(p.into());
     }
     for dir in env::split_paths(&env::var_os("PATH").unwrap_or_default()) {
@@ -128,7 +128,7 @@ fn browser() -> Result<PathBuf> {
 pub async fn open(action: Action, cwd: &Path) -> Result<(Session, Value)> {
     let context = ContextData::default();
     context.register(template::Secrets::process());
-    let (port, owned, url) = match action {
+    let (port, mut owned, url) = match action {
         Action::Attach { port } => (port, None, None),
         Action::Launch {
             url,
@@ -181,10 +181,14 @@ pub async fn open(action: Action, cwd: &Path) -> Result<(Session, Value)> {
             if !port_env_only && !placeholder {
                 command.arg(&arg);
             }
+            let webview2 = match env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") {
+                Ok(existing) if !existing.trim().is_empty() => format!("{existing} {arg}"),
+                _ => arg.clone(),
+            };
             command
                 .current_dir(cwd)
                 .env("QPILOT_CDP_PORT", port.to_string())
-                .env("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", &arg);
+                .env("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", &webview2);
             if url.is_some() {
                 command.arg("about:blank");
             }
@@ -220,7 +224,14 @@ pub async fn open(action: Action, cwd: &Path) -> Result<(Session, Value)> {
             {
                 return Err(e.context(format!("CDP unavailable on port {port}")));
             }
-            Err(_) => tokio::time::sleep(Duration::from_millis(40)).await,
+            Err(_) => {
+                if let Some(owned) = owned.as_mut()
+                    && let Ok(Some(status)) = owned.child.try_wait()
+                {
+                    bail!("process exited before CDP became ready ({status})");
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
         }
     };
     let first = &targets[0];
