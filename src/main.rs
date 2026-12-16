@@ -56,6 +56,9 @@ enum Action {
     /// Keep one persistent connection to the daemon and process NDJSON commands
     #[serde(skip)]
     Repl,
+    /// Check local browser, daemon, and environment readiness
+    #[serde(skip)]
+    Doctor,
     #[command(group=clap::ArgGroup::new("source").required(true).args(["url","cmd","app"]))]
     /// Start an isolated browser or a CDP-compatible executable
     Launch {
@@ -104,6 +107,20 @@ enum Action {
     },
     /// List active sessions held by the local daemon
     Sessions,
+    /// Refresh and list live CDP targets for an active session
+    Targets {
+        #[arg(long)]
+        session: String,
+    },
+    /// Read redacted stdout/stderr logs captured for an active session
+    Logs {
+        #[arg(long)]
+        session: String,
+        #[arg(long, value_enum)]
+        stream: Option<plan::Stream>,
+        #[arg(long, default_value_t = 50)]
+        tail: usize,
+    },
     #[command(group=clap::ArgGroup::new("scope").required(true).args(["session","all"]))]
     /// Release sessions and stop only managed process trees
     Close {
@@ -236,6 +253,7 @@ fn repl_line(
     match cli.action {
         Action::Skill => Ok(json!({"ok":true,"skill":skill::TEXT})),
         Action::InstallSkill { dir, force } => skill::install(dir, force),
+        Action::Doctor => Ok(doctor()),
         Action::Repl => bail!("nested repl unsupported"),
         action => {
             let mut secrets = template::Secrets::default();
@@ -311,6 +329,11 @@ fn client(action: Action) -> Result<Value> {
     };
     exchange(&mut stream, &mut reader, &req)
 }
+fn doctor() -> Value {
+    let cache_dir = cache().ok();
+    let daemon_running = connect().is_ok();
+    browser::doctor(daemon_running, cache_dir.as_deref())
+}
 fn failure(e: anyhow::Error) -> Value {
     json!({"ok":false,"error":format!("{e:#}")})
 }
@@ -341,6 +364,7 @@ fn main() {
             Action::InstallSkill { dir, force } => {
                 skill::install(dir, force).unwrap_or_else(failure)
             }
+            Action::Doctor => doctor(),
             Action::Repl => {
                 if let Err(e) = repl() {
                     println!("{}", failure(e));
@@ -359,7 +383,9 @@ fn main() {
 type Sessions = Arc<Mutex<HashMap<String, Arc<Mutex<Option<browser::Session>>>>>>;
 async fn handle(req: Request, sessions: Sessions) -> Result<Value> {
     match req.action {
-        Action::Skill | Action::InstallSkill { .. } | Action::Repl => bail!("local command"),
+        Action::Skill | Action::InstallSkill { .. } | Action::Repl | Action::Doctor => {
+            bail!("local command")
+        }
         a @ (Action::Launch { .. } | Action::Attach { .. }) => {
             let (session, targets) = browser::open(a, &req.cwd).await?;
             let id = Uuid::new_v4().simple().to_string();
@@ -403,7 +429,10 @@ async fn handle(req: Request, sessions: Sessions) -> Result<Value> {
             }
             Ok(json!({"ok":true,"closed":items.len()}))
         }
-        ref action @ (Action::Inspect { ref session, .. } | Action::Run { ref session, .. }) => {
+        ref action @ (Action::Inspect { ref session, .. } 
+       | Action::Run { ref session, .. }
+       | Action::Targets { ref session }
+       | Action::Logs { ref session, .. }) => {
             let item = sessions
                 .lock()
                 .await
@@ -434,6 +463,14 @@ async fn handle(req: Request, sessions: Sessions) -> Result<Value> {
                             .await?
                             .run(req.steps, &req.cwd)
                             .await
+                    } 
+                    Action::Targets { .. } => {
+                        let targets = active.targets().await?;
+                        Ok(json!({"ok":true,"sessionId":session,"targets":targets}))
+                    }
+                    Action::Logs { stream, tail, .. } => {
+                        let logs = context.dump(*stream, *tail);
+                        Ok(json!({"ok":true,"sessionId":session,"logs":logs}))
                     }
                     _ => unreachable!(),
                 }
