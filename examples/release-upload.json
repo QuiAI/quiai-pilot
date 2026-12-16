@@ -1,0 +1,13 @@
+[
+  {"action": "navigate", "url": "${ADMIN_URL}"},
+  {"action": "fill", "locator": {"role": "textbox", "name": "账号"}, "value": "${ADMIN_USER}"},
+  {"action": "fill", "locator": {"role": "textbox", "name": "密码"}, "value": "${ADMIN_PASS}"},
+  {"action": "click", "locator": {"role": "button", "name": "登录"}},
+  {"action": "wait", "state": "text", "value": "版本管理"},
+  {"action": "click", "locator": {"text": "版本管理"}},
+  {"action": "click", "locator": {"role": "tab", "name": "Windows"}},
+  {"action": "upload", "locator": {"css": "input[type=file]"}, "path": "${INSTALLER_PATH}"},
+  {"action": "click", "locator": {"role": "button", "name": "发布"}},
+  {"action": "assertResponse", "url": "/upload", "status": 200},
+  {"action": "assertNoErrors"}
+]
