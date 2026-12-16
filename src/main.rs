@@ -546,12 +546,12 @@ async fn serve(mut socket: tokio::net::TcpStream, token: String, map: Sessions) 
     let mut first = true;
     loop {
         let mut line = String::new();
-        let read = (&mut reader).take(LIMIT).read_line(&mut line);
+        let mut limited = (&mut reader).take(LIMIT);
         let n = if first {
             first = false;
-            timeout(Duration::from_secs(5), read).await??
+            timeout(Duration::from_secs(5), limited.read_line(&mut line)).await??
         } else {
-            read.await?
+            limited.read_line(&mut line).await?
         };
         if n == 0 {
             return Ok(());
