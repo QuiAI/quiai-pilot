@@ -222,6 +222,44 @@ struct ReplInput {
     args: Vec<String>,
     steps: Option<Value>,
 }
+fn repl_line(
+    line: &str,
+    stream: &mut TcpStream,
+    reader: &mut io::BufReader<TcpStream>,
+    token: &str,
+) -> Result<Value> {
+    let input: ReplInput = serde_json::from_str(line)?;
+    let argv = std::iter::once("qpilot".to_owned()).chain(input.args);
+    let cli = Cli::try_parse_from(argv)?;
+    match cli.action {
+        Action::Skill => Ok(json!({"ok":true,"skill":skill::TEXT})),
+        Action::InstallSkill { dir, force } => skill::install(dir, force),
+        Action::Repl => bail!("nested repl unsupported"),
+        action => {
+            let mut secrets = template::Secrets::default();
+            let steps = if let Action::Run { file, .. } = &action {
+                let data = if let Some(raw) = input.steps {
+                    serde_json::to_vec(&raw)?
+                } else if let Some(path) = file {
+                    fs::read(path)?
+                } else {
+                    bail!("missing steps array for repl run")
+                };
+                plan::parse(&data, &mut secrets)?
+            } else {
+                vec![]
+            };
+            let req = Request {
+                token: token.to_owned(),
+                action,
+                cwd: env::current_dir()?,
+                steps,
+                secrets,
+            };
+            exchange(stream, reader, &req)
+        }
+    }
+}
 fn repl() -> Result<()> {
     let (mut stream, token) = ensure_daemon()?;
     let mut reader = io::BufReader::new(stream.try_clone()?);
@@ -231,43 +269,7 @@ fn repl() -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        let reply = (|| -> Result<Value> {
-            let input: ReplInput = serde_json::from_str(&line)?;
-            let argv = std::iter::once("qpilot".to_owned()).chain(input.args);
-            let cli = Cli::try_parse_from(argv)?;
-            match cli.action {
-                Action::Skill => Ok(json!({"ok":true,"skill":skill::TEXT})),
-                Action::InstallSkill { dir, force } => skill::install(dir, force),
-                Action::Repl => bail!("nested repl unsupported"),
-                action => {
-                    let mut secrets = template::Secrets::default();
-                    let steps = if let Action::Run { file, .. } = &action {
-                        let data = if let Some(raw) = input.steps {
-                            serde_json::to_vec(&raw)?
-                        } else if let Some(path) = file {
-                            fs::read(path)?
-                        } else {
-                            bail!("missing steps array for repl run")
-                        };
-                        plan::parse(&data, &mut secrets)?
-                    } else {
-                        vec![]
-                    };
-                    exchange(
-                        &mut stream,
-                        &mut reader,
-                        &Request {
-                            token: token.clone(),
-                            action,
-                            cwd: env::current_dir()?,
-                            steps,
-                            secrets,
-                        },
-                    )
-                }
-            }
-        })()
-        .unwrap_or_else(failure);
+        let reply = repl_line(&line, &mut stream, &mut reader, &token).unwrap_or_else(failure);
         writeln!(out, "{reply}")?;
         out.flush()?;
     }
@@ -298,17 +300,14 @@ fn client(action: Action) -> Result<Value> {
         Err(_) => ensure_daemon()?,
     };
     let mut reader = io::BufReader::new(stream.try_clone()?);
-    exchange(
-        &mut stream,
-        &mut reader,
-        &Request {
-            token,
-            action,
-            cwd: env::current_dir()?,
-            steps,
-            secrets,
-        },
-    )
+    let req = Request {
+        token,
+        action,
+        cwd: env::current_dir()?,
+        steps,
+        secrets,
+    };
+    exchange(&mut stream, &mut reader, &req)
 }
 fn failure(e: anyhow::Error) -> Value {
     json!({"ok":false,"error":format!("{e:#}")})
