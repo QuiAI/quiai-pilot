@@ -16,7 +16,7 @@ pub struct Page {
     binding: String,
     script: String,
     seq: u64,
-    handles: HashMap<String, u64>,
+    handles: HashMap<String, usize>,
     inspected_loader: String,
 }
 impl Drop for Page {
@@ -32,64 +32,96 @@ impl std::fmt::Display for Disconnected {
     }
 }
 impl std::error::Error for Disconnected {}
-fn ax(tree: &Value) -> impl Iterator<Item = (u64, &str, &str)> {
-    tree["nodes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|n| {
-            if n["ignored"] == true {
-                return None;
-            }
-            Some((
-                n["backendDOMNodeId"].as_u64()?,
-                n["role"]["value"].as_str()?,
-                n["name"]["value"].as_str().unwrap_or(""),
-            ))
-        })
-}
 const VISIBLE: &str = "return this.isConnected && this.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) && this.getClientRects().length>0";
-fn controls<'a>(tree: &'a Value, query: &'a str) -> impl Iterator<Item = (u64, &'a str, &'a str)> {
-    ax(tree).filter(move |&(_, role, name)| {
-        matches!(
-            role,
-            "button"
-                | "link"
-                | "searchbox"
-                | "textbox"
-                | "checkbox"
-                | "radio"
-                | "combobox"
-                | "switch"
-                | "menuitem"
-                | "slider"
-                | "option"
-                | "tab"
-                | "listbox"
-                | "spinbutton"
-                | "treeitem"
-                | "menuitemcheckbox"
-                | "menuitemradio"
-                | "togglebutton"
-                | "DisclosureTriangle"
-        ) && format!("{role} {name}").to_lowercase().contains(query)
-    })
-}
+const DOM_HELPERS: &str = r#"
+const ROLES=new Set(["button","link","searchbox","textbox","checkbox","radio","combobox","switch","menuitem","slider","option","tab","listbox","spinbutton","treeitem","menuitemcheckbox","menuitemradio","togglebutton","DisclosureTriangle"]);
+const roleOf=el=>{
+  const r=el.getAttribute?.("role");
+  if(r)return r;
+  const tag=el.tagName;
+  if(tag==="BUTTON")return "button";
+  if(tag==="A"&&el.hasAttribute("href"))return "link";
+  if(tag==="TEXTAREA")return "textbox";
+  if(tag==="SELECT")return(el.multiple||el.size>1)?"listbox":"combobox";
+  if(tag==="OPTION")return "option";
+  if(tag==="SUMMARY")return "DisclosureTriangle";
+  if(/^H[1-6]$/.test(tag))return "heading";
+  if(tag==="DIALOG")return "dialog";
+  if(tag==="INPUT"){
+    const t=(el.type||"text").toLowerCase();
+    if(t==="hidden")return "";
+    if(t==="button"||t==="submit"||t==="reset"||t==="image")return "button";
+    if(t==="checkbox")return "checkbox";
+    if(t==="radio")return "radio";
+    if(t==="range")return "slider";
+    if(t==="number")return "spinbutton";
+    if(t==="search")return "searchbox";
+    return "textbox";
+  }
+  return "";
+};
+const clean=s=>(s||"").replace(/\s+/g," ").trim();
+const labelText=el=>{
+  if(!el.labels?.length)return "";
+  const parts=[];
+  for(const lb of el.labels){
+    const c=lb.cloneNode(true);
+    c.querySelectorAll("input,textarea,select,button").forEach(n=>n.remove());
+    const t=clean(c.textContent);
+    if(t)parts.push(t);
+  }
+  return parts.join(" ");
+};
+const nameOf=el=>{
+  const ids=el.getAttribute?.("aria-labelledby");
+  if(ids){
+    const t=clean(ids.split(/\s+/).map(id=>document.getElementById(id)?.textContent||"").join(" "));
+    if(t)return t;
+  }
+  const al=clean(el.getAttribute?.("aria-label"));
+  if(al)return al;
+  const lb=labelText(el);
+  if(lb)return lb;
+  if(el.tagName==="INPUT"){
+    const t=(el.type||"text").toLowerCase();
+    if(t==="button"||t==="submit"||t==="reset"){
+      const v=clean(el.value);
+      if(v)return v;
+    }
+    if(t==="image"){
+      const a=clean(el.alt);
+      if(a)return a;
+    }
+  }
+  const txt=clean(el.tagName==="OPTION"?el.textContent:el.innerText);
+  if(txt)return txt;
+  return clean(el.getAttribute?.("placeholder")||el.getAttribute?.("title"));
+};
+const isVisible=el=>el.isConnected&&el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&el.getClientRects().length>0;
+"#;
 fn compress<'a>(
-    elements: impl IntoIterator<Item = (u64, &'a str, &'a str)>,
-    handles: &mut HashMap<String, u64>,
+    elements: impl IntoIterator<Item = (usize, &'a str, &'a str, bool, bool)>,
+    has_more: bool,
+    handles: &mut HashMap<String, usize>,
 ) -> Value {
     handles.clear();
     let mut rows = vec![];
-    let mut more = false;
-    for (id, role, name) in elements {
+    let mut more = has_more;
+    for (idx, role, name, disabled, checked) in elements {
         if rows.len() == 20 || rows.iter().map(String::len).sum::<usize>() >= 800 {
             more = true;
             break;
         }
         let key = format!("@e{}", rows.len() + 1);
-        handles.insert(key.clone(), id);
-        rows.push(format!("{key} {role} {}", short(name, 40)));
+        handles.insert(key.clone(), idx);
+        let mut row = format!("{key} {role} {}", short(name, 40));
+        if disabled {
+            row.push_str(" [disabled]");
+        }
+        if checked {
+            row.push_str(" [checked]");
+        }
+        rows.push(row);
     }
     json!({"ok":true,"elements":rows,"more":more})
 }
@@ -141,7 +173,7 @@ impl Page {
             handles: HashMap::new(),
             inspected_loader: String::new(),
         };
-        for domain in ["Page", "Runtime", "Network", "Accessibility"] {
+        for domain in ["Page", "Runtime", "Network"] {
             page.call(&format!("{domain}.enable"), json!({})).await?;
         }
         page.call("Runtime.addBinding", json!({"name":page.binding}))
@@ -306,75 +338,49 @@ impl Page {
         .await
         .context("navigation timeout")?
     }
-    async fn tree(&mut self) -> Result<Value> {
-        self.call("Accessibility.getFullAXTree", json!({})).await
-    }
-    pub async fn inspect(&mut self, query: Option<String>) -> Result<Value> {
-        let tree = self.tree().await?;
-        self.inspected_loader = self.history.lock().unwrap().loader.clone();
+    pub async fn inspect(&mut self, query: Option<String>, scope: Option<String>) -> Result<Value> {
         let query = query.unwrap_or_default().to_lowercase();
-        let mut candidates = controls(&tree, &query);
-        let mut visible = Vec::new();
-        while visible.len() <= 20 {
-            let items: Vec<_> = candidates.by_ref().take(16).collect();
-            if items.is_empty() {
-                break;
-            }
-            let params = items
-                .iter()
-                .map(|(id, _, _)| Self::resolve_params(*id))
-                .collect();
-            let nodes = self.batch("DOM.resolveNode", params).await?;
-            let mut checks = Vec::new();
-            let mut resolved = Vec::new();
-            for (item, node) in items.into_iter().zip(nodes) {
-                let node = Self::resolved(Self::result("DOM.resolveNode", node))?;
-                if let Some(id) = node["objectId"].as_str() {
-                    checks.push(Self::element_params(id, VISIBLE));
-                    resolved.push(item);
-                }
-            }
-            if checks.is_empty() {
-                continue;
-            }
-            let replies = self.batch("Runtime.callFunctionOn", checks).await?;
-            for (item, reply) in resolved.into_iter().zip(replies) {
-                let result = match Self::result("Runtime.callFunctionOn", reply) {
-                    Ok(v) => v,
-                    Err(e) if Self::stale_node(&e) => continue,
-                    Err(e) => return Err(e),
-                };
-                if Self::element_value(result)? == true {
-                    visible.push(item)
-                }
-            }
-        }
-        self.call("Runtime.releaseObjectGroup", json!({"objectGroup":"step"}))
+        let js = format!(
+            "(()=>{{{DOM_HELPERS}const q={q},sc={sc};const root=sc?document.querySelector(sc):(document.body||document.documentElement);if(!root)return{{error:'scope not found'}};const kept=[],items=[];let more=false;const walk=n=>{{for(let el=n.firstElementChild;el;el=el.nextElementSibling){{const role=roleOf(el);if(ROLES.has(role)&&isVisible(el)){{const name=nameOf(el);if(!q||(role+' '+name).toLowerCase().includes(q)){{if(items.length>=20){{more=true;return true}}kept.push(el);items.push([role,name,Boolean(el.disabled||el.getAttribute('aria-disabled')==='true'),Boolean(el.checked||el.getAttribute('aria-checked')==='true')])}}}}if(el.shadowRoot&&walk(el.shadowRoot))return true;if(walk(el))return true}}return false}};walk(root);globalThis[Symbol.for('qpilot.handles')]=kept;return{{items,more}}}})()",
+            q = json!(query),
+            sc = json!(scope),
+        );
+        let r = self
+            .call(
+                "Runtime.evaluate",
+                json!({"expression":js,"returnByValue":true}),
+            )
             .await?;
-        let names: Vec<_> = visible
-            .iter()
-            .map(|(_, _, name)| self.context.mask(name))
+        ensure!(r["exceptionDetails"].is_null(), "invalid scope selector");
+        let val = &r["result"]["value"];
+        if let Some(err) = val["error"].as_str() {
+            bail!("{err}");
+        }
+        self.inspected_loader = self.history.lock().unwrap().loader.clone();
+        let has_more = val["more"] == true;
+        let parsed: Vec<(usize, String, String, bool, bool)> = val["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(idx, row)| {
+                let arr = row.as_array()?;
+                Some((
+                    idx,
+                    arr.first()?.as_str()?.to_owned(),
+                    self.context.mask(arr.get(1)?.as_str().unwrap_or("")),
+                    arr.get(2).and_then(Value::as_bool).unwrap_or(false),
+                    arr.get(3).and_then(Value::as_bool).unwrap_or(false),
+                ))
+            })
             .collect();
         Ok(compress(
-            visible
-                .iter()
-                .zip(&names)
-                .map(|((id, r, _), s)| (*id, *r, s.as_str())),
+            parsed.iter().map(|(idx, role, name, dis, chk)| {
+                (*idx, role.as_str(), name.as_str(), *dis, *chk)
+            }),
+            has_more,
             &mut self.handles,
         ))
-    }
-    fn resolve_params(id: u64) -> Value {
-        json!({"backendNodeId":id,"objectGroup":"step"})
-    }
-    async fn resolve(&mut self, id: u64) -> Result<Value> {
-        Self::resolved(self.call("DOM.resolveNode", Self::resolve_params(id)).await)
-    }
-    fn resolved(result: Result<Value>) -> Result<Value> {
-        match result {
-            Ok(v) => Ok(v["object"].clone()),
-            Err(e) if e.to_string().contains("No node with given id") => Ok(Value::Null),
-            Err(e) => Err(e),
-        }
     }
     fn stale_node(e: &anyhow::Error) -> bool {
         let s = e.to_string();
@@ -389,44 +395,37 @@ impl Page {
                 "document changed; inspect again"
             );
         }
-        let id = match loc {
-            Locator::Handle(key) => Some(
-                *self
+        let js = match loc {
+            Locator::Handle(key) => {
+                let idx = *self
                     .handles
                     .get(key)
-                    .context("unknown handle; inspect again")?,
+                    .context("unknown handle; inspect again")?;
+                format!("globalThis[Symbol.for('qpilot.handles')]?.[{idx}]??null")
+            }
+            Locator::Role { role, name } => format!(
+                "(()=>{{{DOM_HELPERS}const r={r},nm={nm};const walk=n=>{{for(let el=n.firstElementChild;el;el=el.nextElementSibling){{if(roleOf(el)===r&&nameOf(el)===nm)return el;if(el.shadowRoot){{const s=walk(el.shadowRoot);if(s)return s}}const c=walk(el);if(c)return c}}return null}};return walk(document.body||document.documentElement)}})()",
+                r = json!(role),
+                nm = json!(name),
             ),
-            Locator::Role { role, name } => ax(&self.tree().await?)
-                .find(|(_, r, n)| r == role && n == name)
-                .map(|t| t.0),
-            _ => None,
+            Locator::Css { css } => format!("document.querySelector({})", json!(css)),
+            Locator::Test { testid } => format!(
+                "Array.from(document.querySelectorAll('[data-testid]')).find(e=>e.dataset.testid==={})",
+                json!(testid)
+            ),
+            Locator::Text { text } => format!(
+                "Array.from(document.querySelectorAll('body *')).reverse().find(e=>e.checkVisibility()&&e.innerText?.includes({}))",
+                json!(text)
+            ),
         };
-        let v = if let Some(id) = id {
-            self.resolve(id).await?
-        } else {
-            let js = match loc {
-                Locator::Role { .. } => return Ok(None),
-                Locator::Css { css } => format!("document.querySelector({})", json!(css)),
-                Locator::Test { testid } => format!(
-                    "Array.from(document.querySelectorAll('[data-testid]')).find(e=>e.dataset.testid==={})",
-                    json!(testid)
-                ),
-                Locator::Text { text } => format!(
-                    "Array.from(document.querySelectorAll('body *')).reverse().find(e=>e.checkVisibility()&&e.innerText?.includes({}))",
-                    json!(text)
-                ),
-                _ => unreachable!(),
-            };
-            let r = self
-                .call(
-                    "Runtime.evaluate",
-                    json!({"expression":js,"objectGroup":"step"}),
-                )
-                .await?;
-            ensure!(r["exceptionDetails"].is_null(), "invalid selector");
-            r["result"].clone()
-        };
-        Ok(v["objectId"].as_str().map(String::from))
+        let r = self
+            .call(
+                "Runtime.evaluate",
+                json!({"expression":js,"objectGroup":"step"}),
+            )
+            .await?;
+        ensure!(r["exceptionDetails"].is_null(), "invalid selector");
+        Ok(r["result"]["objectId"].as_str().map(String::from))
     }
     fn element_params(id: &str, body: &str) -> Value {
         json!({"objectId":id,"functionDeclaration":format!("function(){{{body}}}"),"returnByValue":true})
@@ -762,13 +761,20 @@ impl Page {
 }
 #[test]
 fn mapping() {
-    let tree = json!({"nodes":[{"role":{"value":"generic"},"backendDOMNodeId":3},{"role":{"value":"button"},"ignored":true,"backendDOMNodeId":4},{"role":{"value":"link"},"backendDOMNodeId":5},{"role":{"value":"button"},"name":{"value":"Save"},"backendDOMNodeId":42}]});
     let mut map = HashMap::new();
-    compress(controls(&tree, ""), &mut map);
-    assert_eq!(map.len(), 2);
-    assert_eq!(map["@e2"], 42);
-    let out = compress(controls(&tree, "save"), &mut map);
-    assert_eq!(map.len(), 1);
-    assert_eq!(out["elements"][0], "@e1 button Save");
-    assert_eq!(map["@e1"], 42);
+    let out = compress(
+        [
+            (0, "link", "Docs", false, false),
+            (1, "button", "Save", true, false),
+            (2, "checkbox", "Agree", false, true),
+        ],
+        false,
+        &mut map,
+    );
+    assert_eq!(map.len(), 3);
+    assert_eq!(map["@e2"], 1);
+    assert_eq!(out["elements"][0], "@e1 link Docs");
+    assert_eq!(out["elements"][1], "@e2 button Save [disabled]");
+    assert_eq!(out["elements"][2], "@e3 checkbox Agree [checked]");
+    assert_eq!(out["more"], false);
 }
