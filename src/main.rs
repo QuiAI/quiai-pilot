@@ -97,6 +97,8 @@ enum Action {
         #[arg(long)]
         stdin: bool,
     },
+    /// List active sessions held by the local daemon
+    Sessions,
     #[command(group=clap::ArgGroup::new("scope").required(true).args(["session","all"]))]
     /// Release sessions and stop only managed process trees
     Close {
@@ -178,6 +180,12 @@ fn client(action: Action) -> Result<Value> {
     };
     let (mut stream, token) = match connect() {
         Ok(pair) => pair,
+        Err(_) if matches!(action, Action::Sessions) => {
+            return Ok(json!({"ok":true,"sessions":[]}));
+        }
+        Err(_) if matches!(action, Action::Close { all: true, .. }) => {
+            return Ok(json!({"ok":true,"closed":0}));
+        }
         Err(_) => {
             let mut cmd = Command::new(env::current_exe()?);
             #[cfg(unix)]
@@ -276,6 +284,22 @@ async fn handle(req: Request, sessions: Sessions) -> Result<Value> {
                 .await
                 .insert(id, Arc::new(Mutex::new(Some(session))));
             Ok(reply)
+        }
+        Action::Sessions => {
+            let entries: Vec<_> = sessions
+                .lock()
+                .await
+                .iter()
+                .map(|(id, item)| (id.clone(), item.clone()))
+                .collect();
+            let mut list = Vec::new();
+            for (id, item) in entries {
+                if let Some(session) = item.lock().await.as_ref() {
+                    list.push(json!({"sessionId":id,"cdpPort":session.port}));
+                }
+            }
+            list.sort_by(|a, b| a["sessionId"].as_str().cmp(&b["sessionId"].as_str()));
+            Ok(json!({"ok":true,"sessions":list}))
         }
         Action::Close { session, .. } => {
             let mut map = sessions.lock().await;
