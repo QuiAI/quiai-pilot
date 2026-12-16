@@ -136,6 +136,7 @@ fn connect() -> Result<(TcpStream, String)> {
         &(Ipv4Addr::LOCALHOST, s.port).into(),
         Duration::from_millis(250),
     )?;
+    let _ = stream.set_nodelay(true);
     Ok((stream, s.token))
 }
 // A caller capturing stdout waits for EOF. Windows can inherit the original
@@ -436,6 +437,7 @@ async fn daemon() -> Result<()> {
         tokio::select! {
             result = listener.accept() => {
                 let (socket, _) = result?;
+                let _ = socket.set_nodelay(true);
                 jobs.spawn(serve(socket, state.token.clone(), sessions.clone()));
             }
             Some(result) = jobs.join_next() => {
