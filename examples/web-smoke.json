@@ -1,0 +1,8 @@
+[
+  {"action": "wait", "state": "visible", "locator": {"testid": "submit"}},
+  {"action": "fill", "locator": {"testid": "username"}, "value": "${TEST_USER}"},
+  {"action": "click", "locator": {"testid": "submit"}},
+  {"action": "assertResponse", "url": "/api/", "status": 200},
+  {"action": "assertNoErrors"},
+  {"action": "screenshot", "path": "smoke-proof.png"}
+]
