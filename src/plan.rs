@@ -69,7 +69,8 @@ pub enum ActionKind {
     },
     Upload {
         locator: Locator,
-        path: PathBuf,
+        path: Option<PathBuf>,
+        paths: Option<Vec<PathBuf>>,
     },
     AssertResponse {
         url: String,
@@ -216,7 +217,13 @@ pub fn parse(data: &[u8], secrets: &mut template::Secrets) -> Result<Vec<Step>> 
         use ActionKind::*;
         let valid = match &step.op {
             Navigate { url } => url.starts_with("http://") || url.starts_with("https://"),
-            Upload { path, .. } => !path.as_os_str().is_empty(),
+            Upload { path, paths, .. } => match (path, paths) {
+                (Some(p), None) => !p.as_os_str().is_empty(),
+                (None, Some(list)) => {
+                    !list.is_empty() && list.iter().all(|p| !p.as_os_str().is_empty())
+                }
+                _ => false,
+            },
             AssertResponse { url, status, body } => {
                 !url.is_empty()
                     && (100..600).contains(status)
@@ -289,8 +296,11 @@ fn validation() {
         r#"[{"action":"fill","locator":{"css":"a","text":"b"},"value":"x"}]"#,
         r#"[{"action":"assertVisible","locator":"@e1","timeoutMs":0}]"#,
         r#"[{"action":"bad"}]"#,
+        r#"[{"action":"upload","locator":"@e1","paths":[]}]"#,
+        r#"[{"action":"upload","locator":"@e1","path":"a.txt","paths":["b.txt"]}]"#,
     ] {
         assert!(parse(bad.as_bytes()).is_err(), "{bad}");
     }
-    assert!(parse(br#"[{"action":"click","locator":{"role":"button","name":"Go"}},{"action":"wait","state":"url","value":"ok"}]"#).is_ok())
+    assert!(parse(br#"[{"action":"click","locator":{"role":"button","name":"Go"}},{"action":"wait","state":"url","value":"ok"}]"#).is_ok());
+    assert!(parse(br#"[{"action":"upload","locator":"@e1","paths":["a.txt","b.txt"]}]"#).is_ok());
 }

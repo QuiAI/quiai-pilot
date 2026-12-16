@@ -486,7 +486,11 @@ impl Page {
                     ensure!(trace.errors.is_empty(), "{}", trace.errors.join(" | "));
                     return Ok(true);
                 }
-                Upload { locator, path } => {
+                Upload {
+                    locator,
+                    path,
+                    paths,
+                } => {
                     let Some(id) = self.locate(locator).await? else {
                         return Ok(false);
                     };
@@ -497,11 +501,18 @@ impl Page {
                     {
                         return Ok(false);
                     }
-                    let file = cwd.join(path);
-                    ensure!(file.is_file(), "upload file does not exist");
+                    let files: Vec<PathBuf> = if let Some(list) = paths {
+                        list.iter().map(|p| cwd.join(p)).collect()
+                    } else {
+                        vec![cwd.join(path.as_ref().unwrap())]
+                    };
+                    ensure!(
+                        files.iter().all(|f| f.is_file()),
+                        "upload file does not exist"
+                    );
                     self.call(
                         "DOM.setFileInputFiles",
-                        json!({"objectId":id,"files":[file]}),
+                        json!({"objectId":id,"files":files}),
                     )
                     .await?;
                     return Ok(true);
@@ -661,8 +672,10 @@ impl Page {
                 let js = format!(
                     r#"
                     const v={};
-                    if(!Array.from(this.options).some(o=>o.value===v&&!o.disabled))return false;
-                    this.value=v;
+                    const opts=Array.from(this.options).filter(o=>!o.disabled);
+                    const opt=opts.find(o=>o.value===v)||opts.find(o=>o.text.trim()===v||o.label.trim()===v);
+                    if(!opt)return false;
+                    this.value=opt.value;
                     for(const t of ['input','change'])this.dispatchEvent(new Event(t,{{bubbles:true}}));
                     return true;
                 "#,
