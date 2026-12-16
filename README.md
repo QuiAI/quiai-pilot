@@ -50,6 +50,7 @@ qpilot install-skill --dir "$HOME/.claude/skills/quiteer-pilot"
 
 ```sh
 qpilot launch --url http://127.0.0.1:3000 --json
+qpilot sessions --json
 qpilot inspect --session SID --query Save --json
 echo '[{"action":"click","locator":"@e1"},{"action":"assertText","text":"Saved"},{"action":"assertNoErrors"}]' | qpilot run --session SID --stdin --json
 qpilot close --session SID --json
@@ -63,6 +64,7 @@ Harness 使用说明见 [SKILL.md](SKILL.md)。除 `qpilot skill` 的 Markdown �
 - `launch --app /path/to/executable` 或 `launch --cmd "electron ."` 默认追加 `--remote-debugging-port=端口`，同时设置 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 和 `QPILOT_CDP_PORT`，采集 stdout、stderr。cmd 按 shell 引号规则拆分，不运行管道或 shell 展开。Windows 路径优先用 app。使用前台进程，普通 HTTP 服务配合 --url。应用需要实际提供 CDP，Tauri 主要适用于 Windows WebView2，WKWebView 和 WebKitGTK 不提供 Chromium CDP。
 - 包装命令可指定传参位置。例如 `qpilot launch --cmd "npm run dev -- --remote-debugging-port={port}"` 会替换占位符，且不再追加参数。若程序读取 WebView2 参数或端口环境变量，可用 `qpilot launch --cmd "cargo tauri dev" --port-env-only`。两种模式互斥，启动的应用仍须在该端口提供 CDP。
 - `attach --port PORT` 只连接本机已有目标，不接管原进程或其日志。launch 和 attach 返回 sessionId、cdpPort 和 targets 数组，条目为 id、title、url。
+- `qpilot sessions --json` 列出当前 Daemon 持有的会话。`sessions` 数组按 `sessionId` 排序，每项仅含 `sessionId` 和 `cdpPort`。连接不到 Daemon 时返回 `{"ok":true,"sessions":[]}`，不会启动新进程。
 - inspect 和 run 可加 `--target ID`，默认选择首个页面。inspect 从 AX 树筛选可见交互控件，按角色、可访问名称忽略大小写过滤。每次最多 20 项，more 为 true 时用 --query 缩小范围。句柄属于该页面最近一次检查，文档切换后失效。
 - `close --session SID` 释放指定会话，`close --all` 释放同一 Daemon 的全部会话。托管程序用 Unix 进程组或 Windows Job Object 回收，主动脱离进程组的外部服务不受管理。
 
@@ -74,15 +76,16 @@ Harness 使用说明见 [SKILL.md](SKILL.md)。除 `qpilot skill` 的 Markdown �
 ["@e1", {"testid":"save"}, {"role":"button","name":"Save"}, {"text":"保存"}, {"css":"#save"}]
 ```
 
-testid 匹配 data-testid，role 和 name 精确匹配。文本、URL、body 与 contains 均按区分大小写的子串匹配。
+testid 匹配 data-testid，role 和 name 精确匹配。文本定位、文本和 URL 断言、body 与 contains 均按区分大小写的子串匹配。`select` 使用精确匹配。
 
 | action | 其他字段及含义 |
 | --- | --- |
 | navigate | url 为 HTTP(S) 地址，等待文档加载 |
 | click、hover、assertVisible | locator |
-| fill、select | locator、value。fill 传空字符串时全选并按 Backspace 清空，select 按原生 option 的值选择 |
+| fill | locator、value。传空字符串时全选并按 Backspace 清空 |
+| select | locator、value。对原生下拉框跳过带 disabled 的选项，先精确匹配 `option.value`，未命中再按文档顺序精确匹配 `option.text.trim()` 或 `option.label.trim()`。区分大小写，匹配后触发 input 和 change 事件 |
 | press | key，可选 locator。支持单字符、Enter、Tab、Space、Escape、Backspace、Delete、四个方向键。可用 Alt、Control、Meta、Shift 组合，如 `Control+A`、`Meta+K`、`Shift+Tab` |
-| upload | locator、path。直接调用 DOM.setFileInputFiles 设置一个本地文件，允许隐藏的文件输入框 |
+| upload | locator 加单文件 `path` 或非空数组 `paths`，二选一。每个路径都必须是非空字符串，且指向已有文件。相对路径以调用 qpilot 的工作目录为准。允许使用隐藏但启用的文件输入框 |
 | wait | state 为 visible 或 hidden 时传 locator，为 text 时传 value 和可选 locator，为 url 时传 value |
 | assertText | text，可选 locator，默认检索页面正文 |
 | assertUrl | url |
@@ -93,7 +96,20 @@ testid 匹配 data-testid，role 和 name 精确匹配。文本、URL、body 与
 | assertLog | contains，可选 stream 为 stdout 或 stderr，默认任一路 |
 | screenshot | 可选 path，扩展名 png、jpg 或 jpeg。相对路径基于调用目录。默认及失败截图为用户缓存中的唯一 JPEG |
 
-示例片段按被测应用选用。
+### 下拉选择和多文件上传
+
+例如 `<option value="cn" label="中国">China</option>` 可用 `"cn"`、`"中国"` 或 `"China"` 选择，三种写法都使用 `value` 字段。上传多个文件时，目标输入框需支持 `multiple`。qpilot 先检查全部文件，再按数组顺序调用一次 `DOM.setFileInputFiles`。
+
+```json
+[
+  {"action":"select","locator":{"css":"#country"},"value":"中国"},
+  {"action":"upload","locator":{"css":"input[type=file][multiple]"},"paths":["docs/report.pdf","docs/summary.txt"]}
+]
+```
+
+### 单文件上传和事件断言
+
+以下示例按被测应用选用。
 
 ```json
 [
@@ -117,7 +133,7 @@ testid 匹配 data-testid，role 和 name 精确匹配。文本、URL、body 与
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo test --locked -- --test-threads=1
 cargo build --release --locked
 ```
 

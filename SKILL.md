@@ -9,6 +9,7 @@ description: 在需要验收本地 Web、Electron 或 WebView2 行为时被动�
    桌面应用用 `qpilot launch --app /path/to/executable --json` 或 `qpilot launch --cmd "electron ." --json`。
    仅在端口已知且已开启时用 `qpilot attach --port PORT --json`。
 2. 保存 sessionId 为 SID。多页面时从 targets 选 id，在 inspect 和 run 传同一 --target。
+   用 `qpilot sessions --json` 核对已有会话的 sessionId 和 cdpPort。连接不到 Daemon 时返回空列表，不会拉起它。
    `qpilot inspect --session "$SID" --json`，必要时加 `--query Save`。
    句柄仅适用于最近一次检查的文档。导航后重新检查或改用 testid。
 3. 根据实际页面生成一次批量计划。变量由 qpilot 展开，不要在命令行中粘贴密码。
@@ -25,7 +26,10 @@ qpilot run --session "$SID" --stdin --json <<'JSON'
 JSON
 ```
 
-4. 按需用 upload、assertWsFrame、assertIpc 或 assertLog，字段见 README.md。
+   `select` 用 `value` 精确匹配非禁用选项的值，未命中再精确匹配去掉首尾空白的可见文本或标签。
+   `upload` 传单文件 `path` 或非空数组 `paths`，二选一。上传多个文件需支持 `multiple`。相对路径以调用目录为准，所有文件都必须存在。
+
+4. 按需用 assertWsFrame、assertIpc 或 assertLog，字段见 README.md。
    使用条件等待，不加固定延时。退出码 0 通过，1 查失败步骤和截图，2 查参数或连接。
    截图可能含敏感信息，默认只报告路径。不要回显环境变量和原始日志。
 5. 无论成功失败，在 finally 中执行 `qpilot close --session "$SID" --json`，保留原验收退出码。
