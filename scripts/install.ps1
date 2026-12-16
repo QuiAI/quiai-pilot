@@ -26,11 +26,19 @@
         Expand-Archive -LiteralPath $zip -DestinationPath $tmp
         [IO.Directory]::CreateDirectory($dest) | Out-Null
         $exe = Join-Path $dest 'qpilot.exe'
+        $old = "$exe.old"
+        if (Test-Path -LiteralPath $exe) {
+            try { & $exe close --all *> $null } catch {}
+            Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+            try { Move-Item -LiteralPath $exe -Destination $old -Force } catch {}
+        }
         Copy-Item -LiteralPath (Join-Path $tmp 'qpilot.exe') -Destination $exe -Force
+        Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
         if (-not $env:QPILOT_INSTALL_DIR) {
             $userPath = [Environment]::GetEnvironmentVariable('Path','User')
             if (($userPath -split ';') -notcontains $dest) {
-                [Environment]::SetEnvironmentVariable('Path', "$dest;$userPath", 'User')
+                $newPath = if ($userPath) { "$dest;$userPath" } else { $dest }
+                [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
             }
             if (($env:Path -split ';') -notcontains $dest) { $env:Path = "$dest;$env:Path" }
         }

@@ -110,6 +110,24 @@ pub struct KeyEvent {
     pub text: String,
     pub modifiers: u8,
 }
+fn char_vk(ch: char) -> u32 {
+    match ch.to_ascii_uppercase() {
+        c @ ('0'..='9' | 'A'..='Z') => c as u32,
+        ';' | ':' => 186,
+        '=' | '+' => 187,
+        ',' | '<' => 188,
+        '-' | '_' => 189,
+        '.' | '>' => 190,
+        '/' | '?' => 191,
+        '`' | '~' => 192,
+        '[' | '{' => 219,
+        '\\' | '|' => 220,
+        ']' | '}' => 221,
+        '\'' | '"' => 222,
+        _ => 0,
+    }
+}
+
 pub fn key_event(chord: &str) -> Option<KeyEvent> {
     // CDP Input.dispatchKeyEvent modifier bits: Alt=1, Control=2, Meta=4, Shift=8.
     let mut modifiers = 0;
@@ -141,7 +159,7 @@ pub fn key_event(chord: &str) -> Option<KeyEvent> {
         "ArrowRight" => (39, ""),
         "ArrowDown" => (40, ""),
         "Space" => (32, " "),
-        k if k.chars().count() == 1 => (k.to_ascii_uppercase().chars().next()? as u32, k),
+        k if k.chars().count() == 1 => (char_vk(k.chars().next()?), k),
         _ => return None,
     };
     let mut key = if key == "Space" { " " } else { key }.to_owned();
@@ -183,6 +201,10 @@ fn keyboard_chords() {
     );
     assert_eq!(key_event("+").unwrap().text, "+");
     assert_eq!(key_event("Alt++").unwrap().modifiers, 1);
+    assert_eq!(key_event(".").unwrap().vk, 190);
+    assert_eq!(key_event("-").unwrap().vk, 189);
+    assert_eq!(key_event("+").unwrap().vk, 187);
+    assert_eq!(key_event("(").unwrap().vk, 0);
 }
 pub fn parse(data: &[u8], secrets: &mut template::Secrets) -> Result<Vec<Step>> {
     let mut value: Value = serde_json::from_slice(data)?;
