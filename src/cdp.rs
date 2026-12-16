@@ -176,6 +176,11 @@ impl Page {
         for domain in ["Page", "Runtime", "Network"] {
             page.call(&format!("{domain}.enable"), json!({})).await?;
         }
+        page.call(
+            "Page.setDownloadBehavior",
+            json!({"behavior":"allow","downloadPath":std::env::temp_dir(),"eventsEnabled":true}),
+        )
+        .await?;
         page.call("Runtime.addBinding", json!({"name":page.binding}))
             .await?;
         let source = include_str!("invoke.js").replace("__BINDING__", &page.binding);
@@ -485,6 +490,32 @@ impl Page {
                     ensure!(trace.errors.is_empty(), "{}", trace.errors.join(" | "));
                     return Ok(true);
                 }
+                HandleDialog {
+                    accept,
+                    prompt_text,
+                } => {
+                    if !self.history.lock().unwrap().dialog_open {
+                        return Ok(false);
+                    }
+                    let mut params = json!({"accept":accept});
+                    if let Some(text) = prompt_text {
+                        params["promptText"] = json!(text);
+                    }
+                    self.call("Page.handleJavaScriptDialog", params).await?;
+                    self.history.lock().unwrap().dialog_open = false;
+                    return Ok(true);
+                }
+                AssertDownload {
+                    filename,
+                    url,
+                    completed,
+                } => {
+                    return Ok(self.history.lock().unwrap().downloads.iter().any(|d| {
+                        (!*completed || d.completed)
+                            && filename.as_ref().is_none_or(|f| d.filename.contains(f))
+                            && url.as_ref().is_none_or(|u| d.url.contains(u))
+                    }));
+                }
                 Upload {
                     locator,
                     path,
@@ -739,6 +770,19 @@ impl Page {
                         return Err(e);
                     }
                     report["error"] = json!(short(&self.context.mask(&e.to_string()), 600));
+                    if let Ok(Ok(url)) =
+                        timeout(Duration::from_millis(300), self.eval("location.href")).await
+                        && let Some(u) = url.as_str()
+                    {
+                        report["url"] = json!(short(&self.context.mask(u), 512));
+                    }
+                    let recent: Vec<String> = {
+                        let errs = &self.history.lock().unwrap().errors;
+                        errs.iter().rev().take(3).rev().cloned().collect()
+                    };
+                    if !recent.is_empty() {
+                        report["recentErrors"] = json!(recent);
+                    }
                     match self.capture(cwd, None).await {
                         Ok(p) => report["screenshot"] = json!(p),
                         Err(err) => report["screenshotError"] = json!(err.to_string()),
