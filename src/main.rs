@@ -559,7 +559,9 @@ async fn serve(mut socket: tokio::net::TcpStream, token: String, map: Sessions) 
         let req: Request = serde_json::from_str(&line)?;
         ensure!(req.token == token, "invalid token");
         let reply = handle(req, map.clone()).await.unwrap_or_else(failure);
-        write_half.write_all(format!("{reply}\n").as_bytes()).await?;
+        write_half
+            .write_all(format!("{reply}\n").as_bytes())
+            .await?;
     }
 }
 #[test]
