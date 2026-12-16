@@ -544,7 +544,7 @@ impl Page {
                     ensure!(
                         files.iter().all(|f| f.is_file()),
                         "upload file does not exist"
-                 );
+                    );
                     self.call(
                         "DOM.setFileInputFiles",
                         json!({"objectId":id,"files":files}),
@@ -715,7 +715,7 @@ impl Page {
                     return true;
                 "#,
                     json!(value)
-                    );
+                );
                 return Ok(self.element(&id, &js).await? == true);
             }
             _ => {}
