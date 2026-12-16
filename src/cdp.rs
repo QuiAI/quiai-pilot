@@ -486,7 +486,11 @@ impl Page {
                     ensure!(trace.errors.is_empty(), "{}", trace.errors.join(" | "));
                     return Ok(true);
                 }
-                Upload { locator, path, paths } => {
+                Upload {
+                    locator,
+                    path,
+                    paths,
+                } => {
                     let Some(id) = self.locate(locator).await? else {
                         return Ok(false);
                     };
@@ -502,9 +506,15 @@ impl Page {
                     } else {
                         vec![cwd.join(path.as_ref().unwrap())]
                     };
-                    ensure!(files.iter().all(|f| f.is_file()), "upload file does not exist");
-                    self.call("DOM.setFileInputFiles", json!({"objectId":id,"files":files}))
-                        .await?;
+                    ensure!(
+                        files.iter().all(|f| f.is_file()),
+                        "upload file does not exist"
+                    );
+                    self.call(
+                        "DOM.setFileInputFiles",
+                        json!({"objectId":id,"files":files}),
+                    )
+                    .await?;
                     return Ok(true);
                 }
                 AssertResponse { url, status, body } => {
