@@ -117,6 +117,9 @@ pub struct Step {
 fn default_timeout() -> u64 {
     5000
 }
+fn default_true() -> bool {
+    true
+}
 pub struct KeyEvent {
     pub key: String,
     pub vk: u32,
