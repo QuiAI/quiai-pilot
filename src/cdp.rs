@@ -334,9 +334,16 @@ impl Page {
                     resolved.push(item);
                 }
             }
+            if checks.is_empty() {
+                continue;
+            }
             let replies = self.batch("Runtime.callFunctionOn", checks).await?;
             for (item, reply) in resolved.into_iter().zip(replies) {
-                let result = Self::result("Runtime.callFunctionOn", reply)?;
+                let result = match Self::result("Runtime.callFunctionOn", reply) {
+                    Ok(v) => v,
+                    Err(e) if Self::stale_node(&e) => continue,
+                    Err(e) => return Err(e),
+                };
                 if Self::element_value(result)? == true {
                     visible.push(item)
                 }
@@ -368,6 +375,12 @@ impl Page {
             Err(e) if e.to_string().contains("No node with given id") => Ok(Value::Null),
             Err(e) => Err(e),
         }
+    }
+    fn stale_node(e: &anyhow::Error) -> bool {
+        let s = e.to_string();
+        s.contains("Execution context was destroyed")
+            || s.contains("Cannot find context with specified id")
+            || s.contains("Could not find object with given id")
     }
     async fn locate(&mut self, loc: &Locator) -> Result<Option<String>> {
         if matches!(loc, Locator::Handle(_)) {
@@ -581,7 +594,9 @@ impl Page {
                         r#"
                     this.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
                     const r=this.getBoundingClientRect(), x=r.x+r.width/2, y=r.y+r.height/2;
-                    return this.contains(document.elementFromPoint(x,y)) ? [x,y] : null;
+                    let el=document.elementFromPoint(x,y);
+                    while(el&&el.shadowRoot){const inner=el.shadowRoot.elementFromPoint(x,y);if(!inner||inner===el)break;el=inner;}
+                    return this.contains(el) ? [x,y] : null;
                 "#,
                     )
                     .await?;
@@ -690,7 +705,7 @@ impl Page {
             match attempt {
                 Ok(true) => return Ok(None),
                 Ok(false) => {}
-                Err(e) if e.to_string().contains("Execution context was destroyed") => {}
+                Err(e) if Self::stale_node(&e) => {}
                 Err(e) => return Err(e),
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
