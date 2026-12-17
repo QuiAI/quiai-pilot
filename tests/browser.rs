@@ -113,6 +113,27 @@ fn serve(mut stream: TcpStream) {
           root.innerHTML = '<label>Shadow user<input data-testid="shadow-user" onkeydown="if(event.key===\'Enter\')document.querySelector(\'output\').textContent=\'Shadow \'+this.value"></label>';
         </script>"#,
         )
+    } else if line.contains(" /overlay-outer ") {
+        (
+            "200 OK",
+            r#"<link rel="icon" href="data:,"><style>body{margin:0}</style>
+        <iframe name="inner" src="/overlay-inner" style="display:block;margin:24px 0 0 30px;border:5px solid #555;width:320px;height:140px"></iframe>"#,
+        )
+    } else if line.contains(" /overlay-inner ") {
+        (
+            "200 OK",
+            r#"<link rel="icon" href="data:,">
+        <button id="action" onclick="const o=document.querySelector('output');o.dataset.n=String(+o.dataset.n+1);o.textContent='clicks:'+o.dataset.n">Save draft</button>
+        <output data-n="0">clicks:0</output>"#,
+        )
+    } else if line.contains(" /overlay ") {
+        (
+            "200 OK",
+            r#"<link rel="icon" href="data:,">
+        <iframe name="outer" src="/overlay-outer" style="display:block;margin:50px 0 0 60px;border:7px solid #333;width:420px;height:240px"></iframe>
+        <output id="mask-state">mask=0</output>
+        <div id="mask" style="position:fixed;inset:0;z-index:10;background:rgba(0,0,0,.15)" onclick="document.getElementById('mask-state').textContent='mask=1'"><button onclick="event.stopPropagation();this.parentElement.remove()">Dismiss</button></div>"#,
+        )
     } else if line.contains(" /many ") {
         (
             "200 OK",
@@ -699,4 +720,156 @@ fn shadow_dom_input_focus() {
         0,
     );
     assert_eq!(report["steps"].as_array().unwrap().len(), 3, "{report}");
+}
+
+fn files_under(root: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = vec![];
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(files_under(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn attach_session(h: &Harness, port: u16) -> Value {
+    let start = std::time::Instant::now();
+    loop {
+        let out = Command::new(env!("CARGO_BIN_EXE_qpilot"))
+            .current_dir(h.0.path())
+            .env("QPILOT_CACHE", h.0.path())
+            .env("QPILOT_IDLE_SECS", "10")
+            .args(["attach", "--port", &port.to_string(), "--json"])
+            .output()
+            .unwrap();
+        if out.status.code() == Some(0) {
+            return serde_json::from_slice(&out.stdout).unwrap();
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(15));
+        thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+// #31 + #26: sessions attached to the same Chromium port share one download
+// directory; closing one keeps the survivor's files and the last close cleans up.
+#[test]
+fn shared_download_dir_survives_sibling_close() {
+    let h = Harness(tempfile::tempdir().unwrap());
+    let browser = h.cli(&["doctor"], None, 0)["browser"]
+        .as_str()
+        .expect("browser path")
+        .to_owned();
+    let url = format!("{}/downloads", server());
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let profile = tempfile::tempdir().unwrap();
+    let mut child = Command::new(&browser)
+        .args([
+            "--headless=new",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-dev-shm-usage",
+            &format!("--user-data-dir={}", profile.path().display()),
+            &format!("--remote-debugging-port={port}"),
+            &url,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let a = attach_session(&h, port);
+    let b = attach_session(&h, port);
+    let a_id = a["sessionId"].as_str().unwrap();
+    let b_id = b["sessionId"].as_str().unwrap();
+    let report = h.cli(
+        &["run", "--session", a_id, "--stdin"],
+        Some(json!([
+            {"action":"click","locator":{"css":"#solid"}},
+            {"action":"assertDownload","filename":"solid.csv","timeoutMs":5000}
+        ])),
+        0,
+    );
+    assert_eq!(report["steps"].as_array().unwrap().len(), 2, "{report}");
+    let downloads = h.0.path().join("downloads");
+    let files = files_under(&downloads);
+    assert_eq!(files.len(), 1, "{files:?}");
+    let content = std::fs::read(&files[0]).unwrap();
+    assert_eq!(content, b"a,b\n1,2\n3,4\n5,6\n");
+    // Closing B must not remove A's export.
+    h.cli(&["close", "--session", b_id], None, 0);
+    assert_eq!(files_under(&downloads), files);
+    assert_eq!(std::fs::read(&files[0]).unwrap(), content);
+    // Closing the last session cleans the directory (#26).
+    h.cli(&["close", "--session", a_id], None, 0);
+    assert!(files_under(&downloads).is_empty());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+// #34: a top-level modal covering the iframe must block frame clicks instead of
+// clicking the mask and reporting success.
+#[test]
+fn frame_click_is_blocked_by_top_level_overlay() {
+    let h = Harness(tempfile::tempdir().unwrap());
+    let launch = h.cli(
+        &["launch", "--url", &format!("{}/overlay", server())],
+        None,
+        0,
+    );
+    let id = launch["sessionId"].as_str().unwrap();
+    let ax = h.cli(&["inspect", "--session", id, "--frame", "inner"], None, 0);
+    assert!(ax["elements"].to_string().contains("Save draft"), "{ax}");
+    let blocked = h.cli(
+        &["run", "--session", id, "--frame", "inner", "--stdin"],
+        Some(json!([
+            {"action":"click","locator":{"css":"#action"},"timeoutMs":800}
+        ])),
+        1,
+    );
+    assert_eq!(blocked["steps"][0]["ok"], false, "{blocked}");
+    // Neither the mask nor the iframe button received the click.
+    h.cli(
+        &["run", "--session", id, "--stdin"],
+        Some(json!([
+            {"action":"assertText","text":"mask=0","timeoutMs":300}
+        ])),
+        0,
+    );
+    h.cli(
+        &["run", "--session", id, "--frame", "inner", "--stdin"],
+        Some(json!([
+            {"action":"assertText","text":"clicks:0","timeoutMs":300}
+        ])),
+        0,
+    );
+    // Dismiss the mask, then the same frame click succeeds.
+    h.cli(
+        &["run", "--session", id, "--stdin"],
+        Some(json!([
+            {"action":"click","locator":{"role":"button","name":"Dismiss"}}
+        ])),
+        0,
+    );
+    h.cli(
+        &["run", "--session", id, "--frame", "inner", "--stdin"],
+        Some(json!([
+            {"action":"click","locator":{"css":"#action"},"timeoutMs":3000}
+        ])),
+        0,
+    );
+    h.cli(
+        &["run", "--session", id, "--frame", "inner", "--stdin"],
+        Some(json!([
+            {"action":"assertText","text":"clicks:1","timeoutMs":300}
+        ])),
+        0,
+    );
 }

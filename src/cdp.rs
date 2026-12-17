@@ -3,7 +3,12 @@ use base64::prelude::*;
 use futures_util::{SinkExt, StreamExt};
 use observe::{ContextData, History, short};
 use plan::{ActionKind::*, Condition, Direction, Locator, Step};
-use std::{collections::HashSet, io, path::Path, sync::Mutex as Lock};
+use std::{
+    collections::HashSet,
+    io,
+    path::Path,
+    sync::{Mutex as Lock, OnceLock, Weak},
+};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 type Socket = WebSocketStream<tokio::net::TcpStream>;
@@ -18,14 +23,30 @@ pub struct Page {
     seq: u64,
     handles: HashMap<String, usize>,
     inspected_loader: String,
-    _downloads: Option<PathBuf>,
+    _downloads: Option<Arc<DownloadDir>>,
+}
+struct DownloadDir(PathBuf);
+impl Drop for DownloadDir {
+    fn drop(&mut self) {
+        remove_downloads(&self.0);
+    }
+}
+fn shared_download_dir(port: u16) -> Option<Arc<DownloadDir>> {
+    static DIRS: OnceLock<Lock<HashMap<u16, Weak<DownloadDir>>>> = OnceLock::new();
+    let mut map = DIRS.get_or_init(Default::default).lock().unwrap();
+    if let Some(existing) = map.get(&port).and_then(Weak::upgrade) {
+        return Some(existing);
+    }
+    let root = cache().ok()?.join("downloads");
+    let _ = fs::create_dir_all(&root);
+    let path = tempfile::tempdir_in(&root).ok()?.keep();
+    let dir = Arc::new(DownloadDir(path));
+    map.insert(port, Arc::downgrade(&dir));
+    Some(dir)
 }
 impl Drop for Page {
     fn drop(&mut self) {
         self.pump.abort();
-        if let Some(path) = self._downloads.take() {
-            remove_downloads(&path);
-        }
     }
 }
 // Windows keeps downloaded files open until the browser exits, so a removal
@@ -93,10 +114,18 @@ const hitTestInFrames = (el) => {
   let win = doc.defaultView;
   while (win && win.frameElement) {
     const fe = win.frameElement;
+    fe.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
     const fr = fe.getBoundingClientRect();
     const cs = fe.ownerDocument.defaultView.getComputedStyle(fe);
-    x += fr.x + (parseFloat(cs.borderLeftWidth) || 0);
-    y += fr.y + (parseFloat(cs.borderTopWidth) || 0);
+    x += fr.x + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+    y += fr.y + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+    let topHit = fe.ownerDocument.elementFromPoint(x, y);
+    while (topHit && topHit.shadowRoot) {
+      const inner = topHit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === topHit) break;
+      topHit = inner;
+    }
+    if (topHit !== fe) return null;
     win = win.parent;
   }
   return [x, y];
@@ -246,21 +275,14 @@ impl Page {
         for domain in ["Page", "Runtime", "Network"] {
             page.call(&format!("{domain}.enable"), json!({})).await?;
         }
-        if let Ok(base) = cache() {
-            let root = base.join("downloads");
-            let _ = fs::create_dir_all(&root);
-            if let Ok(dir) = tempfile::tempdir_in(&root) {
-                // Take ownership of the path so teardown can retry while the
-                // browser still holds downloaded files open (Windows).
-                let path = dir.keep();
-                let _ = page
-                    .call(
-                        "Page.setDownloadBehavior",
-                        json!({"behavior":"allow","downloadPath":path}),
-                    )
-                    .await;
-                page._downloads = Some(path);
-            }
+        if let Some(dir) = shared_download_dir(port) {
+            let _ = page
+                .call(
+                    "Page.setDownloadBehavior",
+                    json!({"behavior":"allow","downloadPath":&dir.0}),
+                )
+                .await;
+            page._downloads = Some(dir);
         }
         page.call("Runtime.addBinding", json!({"name":page.binding}))
             .await?;
