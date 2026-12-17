@@ -61,7 +61,10 @@ impl Bus {
                     }
                 }
                 if let Some(stream) = conn.as_mut()
-                    && stream.write_all(format!("{line}\n").as_bytes()).await.is_err()
+                    && stream
+                        .write_all(format!("{line}\n").as_bytes())
+                        .await
+                        .is_err()
                 {
                     conn = None;
                 }
