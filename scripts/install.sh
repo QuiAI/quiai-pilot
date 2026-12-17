@@ -9,7 +9,21 @@ install_qpilot() (
         *) echo 'Unsupported platform. Use cargo install instead.' >&2; exit 1 ;;
     esac
     archive="qpilot-$target.tar.gz"
-    base=https://github.com/TaiAiAc/quiteer-pilot/releases/latest/download
+    # Resolve Latest once, so a release rollover cannot mix checksums and archives.
+    releases=https://github.com/TaiAiAc/quiteer-pilot/releases
+    tag=${QPILOT_RELEASE_TAG:-}
+    if [ -z "${QPILOT_RELEASE_DIR:-}" ]; then
+        if [ -z "$tag" ]; then
+            url=$(curl -fsS --proto '=https' -o /dev/null -w '%{redirect_url}' "$releases/latest/download/SHA256SUMS.txt")
+            tag=${url%/SHA256SUMS.txt}
+            tag=${tag##*/}
+        fi
+        if ! printf '%s\n' "$tag" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo 'Invalid release tag' >&2
+            exit 1
+        fi
+        base="$releases/download/$tag"
+    fi
     dest=${QPILOT_INSTALL_DIR:-"$HOME/.local/bin"}
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/qpilot.XXXXXXXX")
     staged=
@@ -36,6 +50,10 @@ install_qpilot() (
     tar -xOzf "$tmp/$archive" qpilot > "$staged"
     test -s "$staged"
     chmod 755 "$staged"
+    if [ -n "$tag" ] && [ "$("$staged" --version)" != "quiteer-pilot ${tag#v}" ]; then
+        echo "qpilot version does not match $tag" >&2
+        exit 1
+    fi
     mv -f "$staged" "$dest/qpilot"
     staged=
     printf 'Installed %s/qpilot\n' "$dest"

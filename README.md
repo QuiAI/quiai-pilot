@@ -146,4 +146,4 @@ cargo build --release --locked
 
 ## 发布
 
-推送 `v*` 标签触发 [Release](.github/workflows/release.yml)。流水线构建 Windows x64、Linux x64、macOS arm64 和 x64 的归档，逐平台执行安装测试，再生成 SHA256SUMS.txt 并发布 GitHub Release。手动运行工作流或在 main 修改安装脚本、发布工作流只生成测试产物，不会创建正式版本。
+推送与 Cargo.toml 版本一致的 `vX.Y.Z` 标签触发 [Release](.github/workflows/release.yml)。请勿提前在 GitHub 手动发布空版本，否则 Latest 下载链接会失效。流水线构建 Windows x64、Linux x64、macOS arm64 和 x64 的归档，逐平台执行安装测试，再将四个包和 SHA256SUMS.txt 上传到草稿，回读核对无误后才发布为 Latest。手动运行工作流或在 main 修改安装脚本、发布工作流只生成测试产物，不会创建正式版本。
