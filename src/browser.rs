@@ -58,13 +58,15 @@ async fn list(port: u16) -> Result<Vec<Target>> {
 }
 impl Session {
     pub async fn shutdown(&mut self) {
-        if self._owned.is_none() {
+        // Stop a managed browser before dropping pages: Windows keeps download
+        // files open until the process exits, which would block their removal.
+        let managed = self._owned.take().is_some();
+        if !managed {
             for page in self.pages.values_mut() {
                 let _ = timeout(Duration::from_secs(1), page.detach()).await;
             }
         }
         self.pages.clear();
-        self._owned.take();
     }
     pub async fn targets(&self) -> Result<Value> {
         Ok(serde_json::to_value(list(self.port).await?)?)

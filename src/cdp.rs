@@ -3,7 +3,7 @@ use base64::prelude::*;
 use futures_util::{SinkExt, StreamExt};
 use observe::{ContextData, History, short};
 use plan::{ActionKind::*, Condition, Direction, Locator, Step};
-use std::{collections::HashSet, path::Path, sync::Mutex as Lock};
+use std::{collections::HashSet, io, path::Path, sync::Mutex as Lock};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 type Socket = WebSocketStream<tokio::net::TcpStream>;
@@ -18,11 +18,29 @@ pub struct Page {
     seq: u64,
     handles: HashMap<String, usize>,
     inspected_loader: String,
-    _downloads: Option<tempfile::TempDir>,
+    _downloads: Option<PathBuf>,
 }
 impl Drop for Page {
     fn drop(&mut self) {
-        self.pump.abort()
+        self.pump.abort();
+        if let Some(path) = self._downloads.take() {
+            remove_downloads(&path);
+        }
+    }
+}
+// Windows keeps downloaded files open until the browser exits, so a removal
+// that fails right after teardown is retried instead of being dropped.
+fn remove_downloads(path: &Path) {
+    let mut delay = Duration::from_millis(10);
+    for attempt in 0..8 {
+        match fs::remove_dir_all(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(_) if attempt < 7 => {
+                std::thread::sleep(delay);
+                delay *= 2;
+            }
+            _ => return,
+        }
     }
 }
 #[derive(Debug)]
@@ -182,13 +200,16 @@ impl Page {
             let root = base.join("downloads");
             let _ = fs::create_dir_all(&root);
             if let Ok(dir) = tempfile::tempdir_in(&root) {
+                // Take ownership of the path so teardown can retry while the
+                // browser still holds downloaded files open (Windows).
+                let path = dir.keep();
                 let _ = page
                     .call(
                         "Page.setDownloadBehavior",
-                        json!({"behavior":"allow","downloadPath":dir.path()}),
+                        json!({"behavior":"allow","downloadPath":path}),
                     )
                     .await;
-                page._downloads = Some(dir);
+                page._downloads = Some(path);
             }
         }
         page.call("Runtime.addBinding", json!({"name":page.binding}))
