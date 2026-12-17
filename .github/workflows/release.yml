@@ -35,6 +35,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - name: Check tag against crate version
+        shell: bash
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version' | tr -d '\r')
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+          echo "QPILOT_RELEASE_TAG=v$version" >> "$GITHUB_ENV"
       - run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Package and test Windows installer
         if: runner.os == 'Windows'
@@ -90,6 +98,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    concurrency: release-publish
     permissions:
       contents: write
     needs: bundle
@@ -99,12 +108,39 @@ jobs:
         with:
           name: release-bundle
           path: dist
-      - name: Upload archives and checksums to GitHub Release
+      - name: Verify uploaded archives before publishing
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          set -euo pipefail
+          tag=$GITHUB_REF_NAME
+          if ! draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+            gh release create "$tag" --draft --verify-tag --generate-notes
+            draft=true
+          fi
+          if [[ "$draft" == true ]]; then
+            gh release upload "$tag" dist/* --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+            # A retry must never delete or replace a public download.
+            names=$(gh release view "$tag" --json assets --jq '.assets[].name')
+            for file in dist/*; do
+              if ! grep -Fxq "${file##*/}" <<< "$names"; then
+                gh release upload "$tag" "$file"
+              fi
+            done
+          fi
+
+          gh release download "$tag" --dir uploaded
+          for file in dist/*; do
+            cmp "$file" "uploaded/${file##*/}"
+          done
+          if [[ "$draft" == true ]]; then
+            # A delayed retry of an older tag must not roll back Latest.
+            latest=$(gh release list --limit 100 --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')
+            promote=true
+            if [[ -n "$latest" && $(printf '%s\n' "$tag" "$latest" | sort -V | tail -1) != "$tag" ]]; then
+              promote=false
+            fi
+            gh release edit "$tag" --draft=false --latest="$promote"
           fi
