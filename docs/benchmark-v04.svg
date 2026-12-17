@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 520" width="1120" height="520" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="barGreen" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="barCyan" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="barBlue" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#60A5FA"/>
+    </linearGradient>
+    <linearGradient id="barSlate" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748B"/>
+    </linearGradient>
+    <linearGradient id="barRed" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#EF4444"/>
+      <stop offset="100%" stop-color="#F87171"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer Card -->
+  <rect x="0" y="0" width="1120" height="520" rx="18" fill="url(#bg)"/>
+  <rect x="1" y="1" width="1118" height="518" rx="17" fill="none" stroke="#1E293B" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="36" y="48" fill="#F8FAFC" font-size="24" font-weight="700">quiteer-pilot (qpilot) v0.4.0 实测性能基准</text>
+  <text x="36" y="74" fill="#94A3B8" font-size="13.5">纯 Rust 单二进制原生 CDP · 零 Node/Playwright 依赖 · 3 轮中位数实测（越低越快）</text>
+
+  <!-- Top KPI Pills -->
+  <g transform="translate(650, 26)">
+    <rect x="0" y="0" width="136" height="54" rx="10" fill="#0F2922" stroke="#10B981" stroke-opacity="0.4"/>
+    <text x="68" y="25" fill="#34D399" font-size="20" font-weight="700" text-anchor="middle">331.7 ms</text>
+    <text x="68" y="44" fill="#94A3B8" font-size="11.5" text-anchor="middle">50 动作 REPL 总耗时</text>
+
+    <rect x="148" y="0" width="136" height="54" rx="10" fill="#0C2535" stroke="#38BDF8" stroke-opacity="0.4"/>
+    <text x="216" y="25" fill="#38BDF8" font-size="20" font-weight="700" text-anchor="middle">13.6 ms</text>
+    <text x="216" y="44" fill="#94A3B8" font-size="11.5" text-anchor="middle">inspect --scope 定位</text>
+
+    <rect x="296" y="0" width="136" height="54" rx="10" fill="#172033" stroke="#60A5FA" stroke-opacity="0.4"/>
+    <text x="364" y="25" fill="#60A5FA" font-size="20" font-weight="700" text-anchor="middle">~0.5 ms</text>
+    <text x="364" y="44" fill="#94A3B8" font-size="11.5" text-anchor="middle">卫星事件流单步开销</text>
+  </g>
+
+  <!-- Left Panel: 50 Actions Comparison -->
+  <rect x="36" y="102" width="600" height="366" rx="14" fill="#0F172A" stroke="#1E293B"/>
+  <text x="58" y="134" fill="#E2E8F0" font-size="16" font-weight="600">50 次连续交互总耗时（20 点击 + 20 断言 + 10 错误检查）</text>
+  <text x="58" y="154" fill="#64748B" font-size="12">对比 v0.2.0 历史基线与 v0.4.0 三种执行模式（中位数，ms）</text>
+
+  <!-- Bars Left Panel (scale: max 3014ms -> 340px width) -->
+  <!-- Row 1: v0.2.0 CLI 3014ms -->
+  <text x="58" y="196" fill="#CBD5E1" font-size="13">v0.2.0 逐条 CLI（基线）</text>
+  <rect x="228" y="180" width="330" height="24" rx="5" fill="url(#barRed)" opacity="0.85"/>
+  <text x="568" y="197" fill="#FCA5A5" font-size="13" font-weight="700">3014 ms</text>
+
+  <!-- Row 2: v0.4.0 CLI 714.7ms -->
+  <text x="58" y="246" fill="#CBD5E1" font-size="13">v0.4.0 逐条 CLI</text>
+  <rect x="228" y="230" width="78" height="24" rx="5" fill="url(#barSlate)"/>
+  <text x="316" y="247" fill="#E2E8F0" font-size="13" font-weight="700">714.7 ms</text>
+  <text x="385" y="247" fill="#34D399" font-size="12">快 4.2×</text>
+
+  <!-- Row 3: v0.4.0 REPL + events 356.9ms -->
+  <text x="58" y="296" fill="#CBD5E1" font-size="13">v0.4.0 REPL + events</text>
+  <rect x="228" y="280" width="39" height="24" rx="5" fill="url(#barBlue)"/>
+  <text x="277" y="297" fill="#93C5FD" font-size="13" font-weight="700">356.9 ms</text>
+  <text x="348" y="297" fill="#94A3B8" font-size="12">卫星监听仅 +7.6%</text>
+
+  <!-- Row 4: v0.4.0 Batch 341.1ms -->
+  <text x="58" y="346" fill="#CBD5E1" font-size="13">v0.4.0 单批 run</text>
+  <rect x="228" y="330" width="37" height="24" rx="5" fill="url(#barCyan)"/>
+  <text x="275" y="347" fill="#7DD3FC" font-size="13" font-weight="700">341.1 ms</text>
+  <text x="346" y="347" fill="#38BDF8" font-size="12">批末统一清理</text>
+
+  <!-- Row 5: v0.4.0 REPL 331.7ms (Winner) -->
+  <rect x="48" y="372" width="576" height="44" rx="8" fill="#064E3B" fill-opacity="0.35" stroke="#10B981" stroke-opacity="0.5"/>
+  <text x="58" y="399" fill="#ECFDF5" font-size="13.5" font-weight="700">v0.4.0 REPL 长连接 ★</text>
+  <rect x="228" y="382" width="36" height="24" rx="5" fill="url(#barGreen)"/>
+  <text x="274" y="399" fill="#34D399" font-size="14" font-weight="700">331.7 ms</text>
+  <text x="348" y="399" fill="#A7F3D0" font-size="12.5" font-weight="600">比逐条 CLI 降 53.6% · 较 v0.2.0 快 9.1×</text>
+
+  <text x="58" y="448" fill="#64748B" font-size="11.5">单动作均摊仅 6.6 ms，兼顾 AI 探索式逐步决策与批量级极速</text>
+
+  <!-- Right Panel: Atomic Operations -->
+  <rect x="656" y="102" width="428" height="366" rx="14" fill="#0F172A" stroke="#1E293B"/>
+  <text x="678" y="134" fill="#E2E8F0" font-size="16" font-weight="600">核心原子操作耗时（v0.4.0）</text>
+  <text x="678" y="154" fill="#64748B" font-size="12">单次 JS 评估定位 + 原生 CDP 直连（中位数，ms）</text>
+
+  <!-- Atomic Bars (scale: max 450ms -> 220px width, min bar 12px for visibility) -->
+  <!-- Item 1: inspect scope 13.6ms -->
+  <text x="678" y="198" fill="#E2E8F0" font-size="13">inspect --scope</text>
+  <rect x="678" y="208" width="24" height="20" rx="5" fill="url(#barGreen)"/>
+  <text x="712" y="223" fill="#34D399" font-size="13.5" font-weight="700">13.6 ms</text>
+  <text x="780" y="223" fill="#64748B" font-size="11.5">min 13.3 / max 16.6</text>
+
+  <!-- Item 2: inspect query 16.5ms -->
+  <text x="678" y="264" fill="#E2E8F0" font-size="13">inspect --query（单次评估）</text>
+  <rect x="678" y="274" width="30" height="20" rx="5" fill="url(#barCyan)"/>
+  <text x="718" y="289" fill="#38BDF8" font-size="13.5" font-weight="700">16.5 ms</text>
+  <text x="786" y="289" fill="#64748B" font-size="11.5">min 16.4 / max 18.4</text>
+
+  <!-- Item 3: Shadow DOM inspect + fill 32.6ms -->
+  <text x="678" y="330" fill="#E2E8F0" font-size="13">open Shadow DOM inspect + fill</text>
+  <rect x="678" y="340" width="56" height="20" rx="5" fill="url(#barBlue)"/>
+  <text x="744" y="355" fill="#60A5FA" font-size="13.5" font-weight="700">32.6 ms</text>
+  <text x="812" y="355" fill="#64748B" font-size="11.5">min 31.8 / max 34.4</text>
+
+  <!-- Item 4: Cold launch 449.2ms -->
+  <text x="678" y="396" fill="#E2E8F0" font-size="13">冷启动至可操作（launch --url）</text>
+  <rect x="678" y="406" width="240" height="20" rx="5" fill="url(#barSlate)"/>
+  <text x="928" y="421" fill="#E2E8F0" font-size="13.5" font-weight="700">449.2 ms</text>
+
+  <text x="678" y="452" fill="#64748B" font-size="11.5">events 订阅退出后空闲 Daemon 正常回收：events_idle_exit_ok = true</text>
+
+  <!-- Footer -->
+  <text x="36" y="498" fill="#64748B" font-size="11.5">环境：Windows x64 Release 构建（a02d2d5 + PR #36）· 本地合成测试页 · 详见仓库 BENCHMARK.md</text>
+  <text x="1084" y="498" fill="#475569" font-size="11.5" text-anchor="end">github.com/TaiAiAc/quiteer-pilot</text>
+</svg>

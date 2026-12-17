@@ -2,6 +2,22 @@
 
 `qpilot` 是给 Coding Harness 按需调用的本地 Web 和桌面应用验收工具。一个 Rust 二进制同时承担 CLI 和 Daemon，直接连接原生 CDP。无需 Node.js、Playwright 或浏览器驱动。嵌入二进制的短脚本只在目标页面的 JavaScript 上下文中运行。
 
+## 性能表现
+
+`qpilot` 以纯 Rust 单二进制直连原生 CDP，无 Node.js 或 Playwright 运行时开销。在本地 3 轮基准测试中（Windows x64 Release，50 次连续交互 = 20 点击 + 20 文本断言 + 10 错误检查）：
+
+![qpilot v0.4.0 性能基准](docs/benchmark-v04.svg)
+
+| 指标 | v0.4.0 中位数 | 说明 |
+| --- | ---: | --- |
+| 50 动作 `qpilot repl` 长连接 | **331.7 ms** | 均摊 **6.6 ms / 步**，比逐条 CLI（714.7 ms）快 **2.15×** |
+| 50 动作单批 `qpilot run` | **341.1 ms** | 批末统一释放句柄，确定性回归首选 |
+| 50 动作 `repl` + `events` 卫星监听 | **356.9 ms** | 挂接实时脱敏事件流每步仅增 **~0.5 ms** |
+| `inspect --scope` / `--query` | **13.6 / 16.5 ms** | 单次页面 JS 评估，支持 open Shadow DOM 与同源 `iframe` |
+| 冷启动至可操作 (`launch --url`) | **449.2 ms** | 独立临时 profile，免手工开调试端口 |
+
+完整测试方法、原始数据与架构优化拆解见 [BENCHMARK.md](BENCHMARK.md)。
+
 ## 安装
 
 ### 预编译版
