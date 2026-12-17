@@ -26,7 +26,7 @@ for arg in "$@"; do
     case "$arg" in
         https://api.github.com/repos/TaiAiAc/quiteer-pilot/releases/latest)
             printf '{"tag_name":"v%s"}' "$TAG"; exit 0 ;;
-        https://github.com/TaiAiAc/quiteer-pilot/releases/latest/download/*) file=${arg##*/} ;;
+        https://github.com/TaiAiAc/quiteer-pilot/releases/download/v"$TAG"/*) file=${arg##*/} ;;
     esac
 done
 case "$file" in
@@ -41,7 +41,7 @@ esac
         &home.join("qpilot"),
         r#"#!/bin/sh
 set -eu
-if [ "$1" = --version ]; then echo "quiteer-pilot $TAG"; exit 0; fi
+if [ "$1" = --version ]; then echo "quiteer-pilot 999.0.0"; exit 0; fi
 test "$*" = "install-skill --force"
 echo 'new skill' > "$HOME/.agents/skills/quiteer-pilot/SKILL.md"
 echo '{"ok":true,"changed":true}'
@@ -84,6 +84,7 @@ echo '{"ok":true,"changed":true}'
             .env("QPILOT_CACHE", home.join("unused"))
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("TAG", tag)
+            .env("QPILOT_RELEASE_TAG", "v0.0.1")
             .env("DIGEST", checksum)
             .env("ARCHIVE", format!("qpilot-{target}.tar.gz"))
             .args(["upgrade", "--json"])
@@ -109,13 +110,13 @@ echo '{"ok":true,"changed":true}'
     );
     fs::write(&skill, "custom").unwrap();
     assert_eq!(run(&["--with-skill"], newer, "bad", 2)["ok"], false);
+    // Even a valid checksum cannot authorize installing the wrong release.
+    let checksum = digest.split_whitespace().next().unwrap();
+    let mismatch = run(&["--with-skill"], "999.0.1", checksum, 2);
+    assert!(mismatch.to_string().contains("version does not match"));
+    assert_eq!(run(&["--check"], current, "", 0)["current"], current);
     assert_eq!(fs::read_to_string(&skill).unwrap(), "custom");
-    let report = run(
-        &["--with-skill"],
-        newer,
-        digest.split_whitespace().next().unwrap(),
-        0,
-    );
+    let report = run(&["--with-skill"], newer, checksum, 0);
     assert_eq!(report["upgraded"], true);
     assert_eq!(report["skillUpdated"], true);
     assert_eq!(fs::read_to_string(skill).unwrap(), "new skill\n");

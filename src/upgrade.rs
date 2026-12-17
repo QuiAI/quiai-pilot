@@ -71,13 +71,18 @@ fn fetch_latest_tag() -> Result<String> {
     let tag = release["tag_name"]
         .as_str()
         .context("release missing tag_name")?;
-    Ok(normalize_tag(tag).to_owned())
+    Ok(tag.trim().to_owned())
 }
 
-fn install(latest: &str, with_skill: bool) -> Result<bool> {
+fn install(tag: &str, with_skill: bool) -> Result<bool> {
     let exe = env::current_exe()?;
     let dir = exe.parent().context("executable has no parent directory")?;
     let installed = dir.join(format!("qpilot{}", env::consts::EXE_SUFFIX));
+    ensure!(
+        exe == installed,
+        "cannot upgrade a renamed executable in place: {}",
+        exe.display()
+    );
 
     #[cfg(windows)]
     let mut cmd = powershell();
@@ -90,6 +95,7 @@ fn install(latest: &str, with_skill: bool) -> Result<bool> {
 
     output(
         cmd.env("QPILOT_INSTALL_DIR", dir)
+            .env("QPILOT_RELEASE_TAG", tag)
             .env_remove("QPILOT_RELEASE_DIR"),
         "qpilot installer",
     )?;
@@ -98,8 +104,8 @@ fn install(latest: &str, with_skill: bool) -> Result<bool> {
         "installed qpilot",
     )?;
     ensure!(
-        String::from_utf8_lossy(&banner).split_whitespace().last() == Some(latest),
-        "installed version does not match GitHub release {latest}"
+        String::from_utf8_lossy(&banner).split_whitespace().last() == Some(normalize_tag(tag)),
+        "installed version does not match GitHub release {tag}"
     );
     if !with_skill {
         return Ok(false);
@@ -117,11 +123,12 @@ fn install(latest: &str, with_skill: bool) -> Result<bool> {
 }
 
 pub fn run(check: bool, with_skill: bool) -> Result<Value> {
-    let latest = fetch_latest_tag()?;
-    let up_to_date = version(CURRENT)? >= version(&latest)?;
+    let tag = fetch_latest_tag()?;
+    let latest = normalize_tag(&tag);
+    let up_to_date = version(CURRENT)? >= version(latest)?;
     let upgraded = !check && !up_to_date;
     let skill_updated = if upgraded {
-        install(&latest, with_skill)?
+        install(&tag, with_skill)?
     } else if !check && with_skill {
         skill::install(None, true)?["changed"] == true
     } else {
