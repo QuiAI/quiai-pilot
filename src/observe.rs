@@ -124,10 +124,12 @@ pub struct Response {
     pub finished: bool,
 }
 pub struct Download {
+    pub seq: u64,
     pub guid: String,
     pub url: String,
     pub filename: String,
     pub completed: bool,
+    pub bytes: u64,
 }
 #[derive(Default)]
 pub struct History {
@@ -135,6 +137,7 @@ pub struct History {
     pub frames: VecDeque<(bool, String, String)>,
     pub calls: VecDeque<(String, String)>,
     pub downloads: VecDeque<Download>,
+    pub download_seq: u64,
     pub errors: Vec<String>,
     sockets: HashMap<String, String>,
     pub dialog_open: bool,
@@ -163,23 +166,31 @@ impl History {
                 self.dialog_open = false;
             }
             "Page.downloadWillBegin" => {
+                self.download_seq += 1;
                 let guid = p["guid"].as_str().unwrap_or("").into();
                 let url = short(p["url"].as_str().unwrap_or(""), 4096);
                 let filename = short(p["suggestedFilename"].as_str().unwrap_or(""), 512);
                 push(
                     &mut self.downloads,
                     Download {
+                        seq: self.download_seq,
                         guid,
                         url,
                         filename,
                         completed: false,
+                        bytes: 0,
                     },
                 );
             }
-            "Page.downloadProgress" if p["state"] == "completed" => {
+            "Page.downloadProgress" => {
                 let guid = p["guid"].as_str().unwrap_or("");
                 if let Some(d) = self.downloads.iter_mut().rev().find(|d| d.guid == guid) {
-                    d.completed = true;
+                    if let Some(n) = p["receivedBytes"].as_f64() {
+                        d.bytes = n.max(0.0) as u64;
+                    }
+                    if p["state"] == "completed" {
+                        d.completed = true;
+                    }
                 }
             }
             "Network.responseReceived" => {
