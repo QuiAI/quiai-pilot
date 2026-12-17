@@ -1,5 +1,6 @@
 mod browser;
 mod cdp;
+mod events;
 mod observe;
 mod plan;
 mod skill;
@@ -118,6 +119,8 @@ enum Action {
     },
     /// List active sessions held by the local daemon
     Sessions,
+    /// Stream redacted NDJSON lifecycle events for external satellites
+    Events,
     /// Refresh and list live CDP targets for an active session
     Targets {
         #[arg(long)]
@@ -267,6 +270,7 @@ fn repl_line(
         Action::Upgrade { .. } => bail!("upgrade unsupported inside repl"),
         Action::Doctor => Ok(doctor()),
         Action::Repl => bail!("nested repl unsupported"),
+        Action::Events => bail!("events stream unsupported inside repl"),
         action => {
             let mut secrets = template::Secrets::default();
             let steps = if let Action::Run { file, .. } = &action {
@@ -291,6 +295,30 @@ fn repl_line(
             exchange(stream, reader, &req)
         }
     }
+}
+fn events_stream() -> Result<()> {
+    let (mut stream, token) = ensure_daemon()?;
+    let req = Request {
+        token,
+        action: Action::Events,
+        cwd: env::current_dir()?,
+        steps: vec![],
+        secrets: template::Secrets::default(),
+    };
+    let mut data = serde_json::to_vec(&req)?;
+    data.push(b'\n');
+    stream.write_all(&data)?;
+    stream.flush()?;
+    let mut out = io::stdout().lock();
+    for line in io::BufReader::new(stream).lines() {
+        let line = line?;
+        if line.is_empty() {
+            continue;
+        }
+        writeln!(out, "{line}")?;
+        out.flush()?;
+    }
+    Ok(())
 }
 fn repl() -> Result<()> {
     let (mut stream, token) = ensure_daemon()?;
@@ -387,6 +415,13 @@ fn main() {
                 }
                 return;
             }
+            Action::Events => {
+                if let Err(e) = events_stream() {
+                    println!("{}", failure(e));
+                    std::process::exit(2);
+                }
+                return;
+            }
             other => client(other).unwrap_or_else(failure),
         },
         Err(e) if e.use_stderr() && env::args_os().any(|a| a == "--json") => failure(e.into()),
@@ -396,12 +431,13 @@ fn main() {
     std::process::exit(code(&result))
 }
 type Sessions = Arc<Mutex<HashMap<String, Arc<Mutex<Option<browser::Session>>>>>>;
-async fn handle(req: Request, sessions: Sessions) -> Result<Value> {
+async fn handle(req: Request, sessions: Sessions, bus: &events::Bus) -> Result<Value> {
     match req.action {
         Action::Skill
         | Action::InstallSkill { .. }
         | Action::Upgrade { .. }
         | Action::Repl
+        | Action::Events
         | Action::Doctor => {
             bail!("local command")
         }
@@ -410,12 +446,13 @@ async fn handle(req: Request, sessions: Sessions) -> Result<Value> {
             let id = Uuid::new_v4().simple().to_string();
             let mut targets = targets;
             session.context.redact(&mut targets);
-            let reply = json!({"ok":true,"sessionId":id,"cdpPort":session.port,"targets":targets});
+            let out = json!({"ok":true,"sessionId":id,"cdpPort":session.port,"targets":targets});
             sessions
                 .lock()
                 .await
-                .insert(id, Arc::new(Mutex::new(Some(session))));
-            Ok(reply)
+                .insert(id.clone(), Arc::new(Mutex::new(Some(session))));
+            bus.emit("session.opened", Some(&id), out.clone());
+            Ok(out)
         }
         Action::Sessions => {
             let entries: Vec<_> = sessions
@@ -435,8 +472,8 @@ async fn handle(req: Request, sessions: Sessions) -> Result<Value> {
         }
         Action::Close { session, .. } => {
             let mut map = sessions.lock().await;
-            let items = if let Some(id) = session {
-                vec![map.remove(&id).context("unknown session")?]
+            let items = if let Some(id) = session.as_deref() {
+                vec![map.remove(id).context("unknown session")?]
             } else {
                 map.drain().map(|(_, v)| v).collect()
             };
@@ -446,7 +483,9 @@ async fn handle(req: Request, sessions: Sessions) -> Result<Value> {
                     session.shutdown().await;
                 }
             }
-            Ok(json!({"ok":true,"closed":items.len()}))
+            let out = json!({"ok":true,"closed":items.len()});
+            bus.emit("session.closed", session.as_deref(), out.clone());
+            Ok(out)
         }
         ref action @ (Action::Inspect { ref session, .. }
         | Action::Run { ref session, .. }
@@ -497,6 +536,14 @@ async fn handle(req: Request, sessions: Sessions) -> Result<Value> {
             .await;
             let mut reply = result.unwrap_or_else(failure);
             context.redact(&mut reply);
+            let kind = match action {
+                Action::Inspect { .. } => Some("inspect.finished"),
+                Action::Run { .. } => Some("run.finished"),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                bus.emit(kind, Some(session), reply.clone());
+            }
             Ok(reply)
         }
     }
@@ -541,6 +588,8 @@ async fn daemon() -> Result<()> {
     serde_json::to_writer(&mut tmp, &state)?;
     tmp.persist(&path)?;
     let sessions = Sessions::default();
+    let bus = events::Bus::new();
+    bus.start_sink();
     let mut jobs = tokio::task::JoinSet::new();
     let idle = Duration::from_secs(
         env::var("QPILOT_IDLE_SECS")
@@ -585,7 +634,7 @@ async fn daemon() -> Result<()> {
             result = listener.accept() => {
                 let (socket, _) = result?;
                 let _ = socket.set_nodelay(true);
-                jobs.spawn(serve(socket, state.token.clone(), sessions.clone()));
+                jobs.spawn(serve(socket, state.token.clone(), sessions.clone(), bus.clone()));
             }
             Some(result) = jobs.join_next() => {
                 if matches!(result, Ok(Ok(()))) { last = Instant::now() }
@@ -603,7 +652,12 @@ async fn daemon() -> Result<()> {
     fs::remove_file(path)?;
     Ok(())
 }
-async fn serve(mut socket: tokio::net::TcpStream, token: String, map: Sessions) -> Result<()> {
+async fn serve(
+    mut socket: tokio::net::TcpStream,
+    token: String,
+    map: Sessions,
+    bus: events::Bus,
+) -> Result<()> {
     let (read_half, mut write_half) = socket.split();
     let mut reader = tokio::io::BufReader::new(read_half);
     let mut first = true;
@@ -621,7 +675,24 @@ async fn serve(mut socket: tokio::net::TcpStream, token: String, map: Sessions) 
         }
         let req: Request = serde_json::from_str(&line)?;
         ensure!(req.token == token, "invalid token");
-        let reply = handle(req, map.clone()).await.unwrap_or_else(failure);
+        if matches!(req.action, Action::Events) {
+            let mut rx = bus.subscribe();
+            loop {
+                let line = match rx.recv().await {
+                    Ok(line) => line,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+                };
+                if write_half
+                    .write_all(format!("{line}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return Ok(());
+                }
+            }
+        }
+        let reply = handle(req, map.clone(), &bus).await.unwrap_or_else(failure);
         write_half
             .write_all(format!("{reply}\n").as_bytes())
             .await?;
