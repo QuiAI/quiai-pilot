@@ -730,18 +730,28 @@ async fn serve(
         ensure!(req.token == token, "invalid token");
         if matches!(req.action, Action::Events) {
             let mut rx = bus.subscribe();
+            let mut eof = [0u8; 1];
             loop {
-                let line = match rx.recv().await {
-                    Ok(line) => line,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
-                };
-                if write_half
-                    .write_all(format!("{line}\n").as_bytes())
-                    .await
-                    .is_err()
-                {
-                    return Ok(());
+                tokio::select! {
+                    res = rx.recv() => {
+                        let line = match res {
+                            Ok(line) => line,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+                        };
+                        if write_half
+                            .write_all(format!("{line}\n").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            return Ok(());
+                        }
+                    }
+                    res = reader.read(&mut eof) => {
+                        if matches!(res, Ok(0) | Err(_)) {
+                            return Ok(());
+                        }
+                    }
                 }
             }
         }

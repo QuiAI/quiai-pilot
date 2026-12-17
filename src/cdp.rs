@@ -801,7 +801,7 @@ impl Page {
                         doc.getSelection().removeAllRanges();
                         doc.getSelection().addRange(r);
                     }else this.select();
-                    return doc.activeElement===this;
+                    return (this.getRootNode().activeElement ?? doc.activeElement)===this;
                 "#,
                     )
                     .await?;
@@ -819,7 +819,7 @@ impl Page {
                     && self
                         .element(
                             &id,
-                            "this.focus();return this.ownerDocument.activeElement===this",
+                            "this.focus();return (this.getRootNode().activeElement ?? this.ownerDocument.activeElement)===this",
                         )
                         .await?
                         != true
