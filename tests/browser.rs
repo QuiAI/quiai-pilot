@@ -873,3 +873,43 @@ fn frame_click_is_blocked_by_top_level_overlay() {
         0,
     );
 }
+
+// REPL run accepts inline steps without requiring an explicit --stdin flag,
+// matching the documented NDJSON form.
+#[test]
+fn repl_run_accepts_inline_steps() {
+    let h = Harness(tempfile::tempdir().unwrap());
+    let launch = h.cli(&["launch", "--url", &server()], None, 0);
+    let id = launch["sessionId"].as_str().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qpilot"))
+        .arg("repl")
+        .current_dir(h.0.path())
+        .env("QPILOT_CACHE", h.0.path())
+        .env("QPILOT_IDLE_SECS", "10")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "args": ["run", "--session", id],
+            "steps": [{"action": "assertText", "text": "Username"}]
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    // The CLI path still insists on an explicit input source.
+    h.cli(&["run", "--session", id], None, 2);
+}

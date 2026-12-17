@@ -276,8 +276,21 @@ struct ReplInput {
 type ReplConn = (TcpStream, io::BufReader<TcpStream>, String);
 fn repl_line(line: &str, conn: &mut Option<ReplConn>) -> Result<Value> {
     let input: ReplInput = serde_json::from_str(line)?;
-    let argv = std::iter::once("qpilot".to_owned()).chain(input.args);
-    let cli = Cli::try_parse_from(argv)?;
+    let mut argv: Vec<String> = std::iter::once("qpilot".to_owned())
+        .chain(input.args)
+        .collect();
+    // Inline `steps` act as the run input, so REPL run does not need --stdin.
+    let cli = match Cli::try_parse_from(argv.clone()) {
+        Ok(cli) => cli,
+        Err(err)
+            if input.steps.is_some()
+                && err.kind() == clap::error::ErrorKind::MissingRequiredArgument =>
+        {
+            argv.push("--stdin".into());
+            Cli::try_parse_from(argv)?
+        }
+        Err(err) => return Err(err.into()),
+    };
     match cli.action {
         Action::Skill => Ok(json!({"ok":true,"skill":skill::TEXT})),
         Action::InstallSkill { dir, force } => skill::install(dir, force),
