@@ -124,10 +124,12 @@ pub struct Response {
     pub finished: bool,
 }
 pub struct Download {
+    pub seq: u64,
     pub guid: String,
     pub url: String,
     pub filename: String,
     pub completed: bool,
+    pub bytes: u64,
 }
 #[derive(Default)]
 pub struct History {
@@ -135,6 +137,7 @@ pub struct History {
     pub frames: VecDeque<(bool, String, String)>,
     pub calls: VecDeque<(String, String)>,
     pub downloads: VecDeque<Download>,
+    pub download_seq: u64,
     pub errors: Vec<String>,
     sockets: HashMap<String, String>,
     pub dialog_open: bool,
@@ -142,6 +145,39 @@ pub struct History {
     pub loader: String,
 }
 impl History {
+    // Only downloads begun after the current plan started count, so a repeated
+    // filename from an earlier run cannot satisfy a fresh assertion.
+    pub fn download(
+        &self,
+        since: u64,
+        filename: Option<&str>,
+        url: Option<&str>,
+        completed: bool,
+    ) -> Result<bool> {
+        let matching: Vec<_> = self
+            .downloads
+            .iter()
+            .filter(|d| {
+                d.seq > since
+                    && filename.is_none_or(|f| d.filename.contains(f))
+                    && url.is_none_or(|u| d.url.contains(u))
+            })
+            .collect();
+        if !completed {
+            return Ok(!matching.is_empty());
+        }
+        if matching.iter().any(|d| d.completed && d.bytes > 0) {
+            return Ok(true);
+        }
+        // A finished zero-byte export cannot satisfy the assertion; report it
+        // instead of waiting for the step timeout.
+        if let Some(empty) = matching.iter().find(|d| d.completed && d.bytes == 0)
+            && !matching.iter().any(|d| !d.completed)
+        {
+            bail!("download is empty: {}", empty.filename);
+        }
+        Ok(false)
+    }
     pub fn record(&mut self, event: &Value, binding: &str, ctx: &ContextData) {
         let p = &event["params"];
         let id = p["requestId"].as_str().unwrap_or("");
@@ -163,23 +199,31 @@ impl History {
                 self.dialog_open = false;
             }
             "Page.downloadWillBegin" => {
+                self.download_seq += 1;
                 let guid = p["guid"].as_str().unwrap_or("").into();
                 let url = short(p["url"].as_str().unwrap_or(""), 4096);
                 let filename = short(p["suggestedFilename"].as_str().unwrap_or(""), 512);
                 push(
                     &mut self.downloads,
                     Download {
+                        seq: self.download_seq,
                         guid,
                         url,
                         filename,
                         completed: false,
+                        bytes: 0,
                     },
                 );
             }
-            "Page.downloadProgress" if p["state"] == "completed" => {
+            "Page.downloadProgress" => {
                 let guid = p["guid"].as_str().unwrap_or("");
                 if let Some(d) = self.downloads.iter_mut().rev().find(|d| d.guid == guid) {
-                    d.completed = true;
+                    if let Some(n) = p["receivedBytes"].as_f64() {
+                        d.bytes = d.bytes.max(n.max(0.0) as u64);
+                    }
+                    if p["state"] == "completed" {
+                        d.completed = true;
+                    }
                 }
             }
             "Network.responseReceived" => {
@@ -298,5 +342,41 @@ fn both_streams_are_redacted() {
     assert_eq!(
         ctx.dump(Some(Stream::Stderr), 1)["stderr"],
         json!(["end [REDACTED]"])
+    );
+}
+#[test]
+fn downloads_track_bytes_and_scope_assertions_to_the_current_run() {
+    let ctx = ContextData::default();
+    let mut history = History::default();
+    let begin = |guid: &str, name: &str| json!({"method":"Page.downloadWillBegin","params":{"guid":guid,"url":format!("http://127.0.0.1/{name}"),"suggestedFilename":name}});
+    let progress = |guid: &str, bytes: u64, state: &str| json!({"method":"Page.downloadProgress","params":{"guid":guid,"receivedBytes":bytes,"state":state}});
+    history.record(&begin("a", "solid.csv"), "b", &ctx);
+    assert_eq!(history.download_seq, 1);
+    assert_eq!(history.downloads[0].seq, 1);
+    // In-progress bytes alone do not satisfy a completed assertion.
+    history.record(&progress("a", 16, "inProgress"), "b", &ctx);
+    assert_eq!(history.downloads[0].bytes, 16);
+    assert!(!history.download(0, Some("solid.csv"), None, true).unwrap());
+    history.record(&progress("a", 16, "completed"), "b", &ctx);
+    assert!(history.download(0, Some("solid.csv"), None, true).unwrap());
+    // A canceled trailing event must not erase observed bytes.
+    history.record(&progress("a", 0, "canceled"), "b", &ctx);
+    assert_eq!(history.downloads[0].bytes, 16);
+
+    // A later run starts after the existing download sequence and must not see it.
+    history.record(&begin("b", "empty.csv"), "b", &ctx);
+    assert_eq!(history.downloads[1].seq, 2);
+    assert!(!history.download(1, Some("solid.csv"), None, true).unwrap());
+    history.record(&progress("b", 0, "completed"), "b", &ctx);
+    let err = history
+        .download(1, Some("empty.csv"), None, true)
+        .unwrap_err();
+    assert!(err.to_string().contains("download is empty"), "{err}");
+    assert!(history.download(1, Some("empty.csv"), None, false).unwrap());
+    assert!(history.download(1, None, Some("empty.csv"), false).unwrap());
+    assert!(
+        !history
+            .download(1, Some("missing.csv"), None, true)
+            .unwrap()
     );
 }

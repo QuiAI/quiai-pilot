@@ -3,7 +3,7 @@ use base64::prelude::*;
 use futures_util::{SinkExt, StreamExt};
 use observe::{ContextData, History, short};
 use plan::{ActionKind::*, Condition, Direction, Locator, Step};
-use std::{collections::HashSet, path::Path, sync::Mutex as Lock};
+use std::{collections::HashSet, io, path::Path, sync::Mutex as Lock};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 type Socket = WebSocketStream<tokio::net::TcpStream>;
@@ -18,10 +18,29 @@ pub struct Page {
     seq: u64,
     handles: HashMap<String, usize>,
     inspected_loader: String,
+    _downloads: Option<PathBuf>,
 }
 impl Drop for Page {
     fn drop(&mut self) {
-        self.pump.abort()
+        self.pump.abort();
+        if let Some(path) = self._downloads.take() {
+            remove_downloads(&path);
+        }
+    }
+}
+// Windows keeps downloaded files open until the browser exits, so a removal
+// that fails right after teardown is retried instead of being dropped.
+fn remove_downloads(path: &Path) {
+    let mut delay = Duration::from_millis(10);
+    for attempt in 0..8 {
+        match fs::remove_dir_all(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(_) if attempt < 7 => {
+                std::thread::sleep(delay);
+                delay *= 2;
+            }
+            _ => return,
+        }
     }
 }
 #[derive(Debug)]
@@ -172,19 +191,26 @@ impl Page {
             seq: 0,
             handles: HashMap::new(),
             inspected_loader: String::new(),
+            _downloads: None,
         };
         for domain in ["Page", "Runtime", "Network"] {
             page.call(&format!("{domain}.enable"), json!({})).await?;
         }
-        if let Ok(dir) = cache() {
-            let dl = dir.join("downloads");
-            let _ = fs::create_dir_all(&dl);
-            let _ = page
-                .call(
-                    "Page.setDownloadBehavior",
-                    json!({"behavior":"allow","downloadPath":dl}),
-                )
-                .await;
+        if let Ok(base) = cache() {
+            let root = base.join("downloads");
+            let _ = fs::create_dir_all(&root);
+            if let Ok(dir) = tempfile::tempdir_in(&root) {
+                // Take ownership of the path so teardown can retry while the
+                // browser still holds downloaded files open (Windows).
+                let path = dir.keep();
+                let _ = page
+                    .call(
+                        "Page.setDownloadBehavior",
+                        json!({"behavior":"allow","downloadPath":path}),
+                    )
+                    .await;
+                page._downloads = Some(path);
+            }
         }
         page.call("Runtime.addBinding", json!({"name":page.binding}))
             .await?;
@@ -470,6 +496,7 @@ impl Page {
         op: &plan::ActionKind,
         cwd: &Path,
         checked: &mut HashSet<String>,
+        download_since: u64,
     ) -> Result<bool> {
         let locator =
             match op {
@@ -515,11 +542,12 @@ impl Page {
                     url,
                     completed,
                 } => {
-                    return Ok(self.history.lock().unwrap().downloads.iter().any(|d| {
-                        (!*completed || d.completed)
-                            && filename.as_ref().is_none_or(|f| d.filename.contains(f))
-                            && url.as_ref().is_none_or(|u| d.url.contains(u))
-                    }));
+                    return self.history.lock().unwrap().download(
+                        download_since,
+                        filename.as_deref(),
+                        url.as_deref(),
+                        *completed,
+                    );
                 }
                 Upload {
                     locator,
@@ -742,14 +770,21 @@ impl Page {
         fs::write(&path, bytes)?;
         Ok(path)
     }
-    async fn execute(&mut self, step: &Step, cwd: &Path) -> Result<Option<PathBuf>> {
+    async fn execute(
+        &mut self,
+        step: &Step,
+        cwd: &Path,
+        download_since: u64,
+    ) -> Result<Option<PathBuf>> {
         if let Screenshot { path } = &step.op {
             return self.capture(cwd, path.as_deref()).await.map(Some);
         }
         let mut checked = HashSet::new();
         loop {
             ensure!(!self.replies.is_closed(), Disconnected);
-            let attempt = self.attempt(&step.op, cwd, &mut checked).await;
+            let attempt = self
+                .attempt(&step.op, cwd, &mut checked, download_since)
+                .await;
             match attempt {
                 Ok(true) => return Ok(None),
                 Ok(false) => {}
@@ -761,11 +796,15 @@ impl Page {
     }
     pub async fn run(&mut self, steps: Vec<Step>, cwd: &Path) -> Result<Value> {
         let mut reports = vec![];
+        let download_since = self.history.lock().unwrap().download_seq;
         for step in steps {
             let start = Instant::now();
-            let result = timeout(Duration::from_millis(step.ms), self.execute(&step, cwd))
-                .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("timeout after {} ms", step.ms)));
+            let result = timeout(
+                Duration::from_millis(step.ms),
+                self.execute(&step, cwd, download_since),
+            )
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("timeout after {} ms", step.ms)));
             let mut report = json!({"action":serde_json::to_value(&step.op)?["action"],"ms":start.elapsed().as_millis(),"ok":result.is_ok()});
             match result {
                 Ok(Some(p)) => report["screenshot"] = json!(p),

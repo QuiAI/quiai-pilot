@@ -122,21 +122,75 @@ fn install(tag: &str, with_skill: bool) -> Result<bool> {
         .context("invalid install-skill response")
 }
 
+fn installed_exe(exe: &std::path::Path) -> Result<std::path::PathBuf> {
+    let dir = exe.parent().context("executable has no parent directory")?;
+    Ok(dir.join(format!("qpilot{}", env::consts::EXE_SUFFIX)))
+}
+
+// Running the current path after replacement executes the new binary.
+fn installed_version(exe: &std::path::Path) -> Option<String> {
+    let output = Command::new(exe).arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .last()
+        .map(str::to_owned)
+}
+
+fn partial_install(latest: &str, installed: Option<String>, error: String) -> Value {
+    let upgraded = installed.as_deref() == Some(latest);
+    json!({
+        "ok": false,
+        "current": CURRENT,
+        "latest": latest,
+        "installedVersion": installed,
+        "upgraded": upgraded,
+        "skillUpdated": false,
+        "stage": if upgraded { "skill" } else { "install" },
+        "error": error
+    })
+}
+
 pub fn run(check: bool, with_skill: bool) -> Result<Value> {
     let tag = fetch_latest_tag()?;
     let latest = normalize_tag(&tag);
     let up_to_date = version(CURRENT)? >= version(latest)?;
     let upgraded = !check && !up_to_date;
-    let skill_updated = if upgraded {
-        install(&tag, with_skill)?
-    } else if !check && with_skill {
+    if upgraded {
+        match install(&tag, with_skill) {
+            Ok(skill_updated) => {
+                return Ok(json!({
+                    "ok": true,
+                    "current": CURRENT,
+                    "latest": latest,
+                    "upToDate": true,
+                    "upgraded": true,
+                    "skillUpdated": skill_updated
+                }));
+            }
+            Err(e) => {
+                let installed = env::current_exe()
+                    .ok()
+                    .and_then(|exe| installed_exe(&exe).ok())
+                    .and_then(|exe| installed_version(&exe));
+                return Ok(partial_install(latest, installed, format!("{e:#}")));
+            }
+        }
+    }
+    let skill_updated = if !check && with_skill {
         skill::install(None, true)?["changed"] == true
     } else {
         false
     };
     Ok(json!({
-        "ok":true,"current":CURRENT,"latest":latest,"upToDate":up_to_date || upgraded,
-        "upgraded":upgraded,"skillUpdated":skill_updated
+        "ok": true,
+        "current": CURRENT,
+        "latest": latest,
+        "upToDate": up_to_date,
+        "upgraded": false,
+        "skillUpdated": skill_updated
     }))
 }
 
@@ -158,5 +212,28 @@ mod tests {
         for invalid in ["", "1.2", "1.2.3.4", "not-a-tag"] {
             assert!(version(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn partial_install_reports_installed_version_and_stage() {
+        let report = partial_install(
+            "0.4.0",
+            Some("0.4.0".into()),
+            "qpilot upgraded but Skill refresh failed".into(),
+        );
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["upgraded"], true);
+        assert_eq!(report["installedVersion"], "0.4.0");
+        assert_eq!(report["skillUpdated"], false);
+        assert_eq!(report["stage"], "skill");
+
+        let unchanged = partial_install("0.4.0", Some("0.3.1".into()), "checksum".into());
+        assert_eq!(unchanged["upgraded"], false);
+        assert_eq!(unchanged["installedVersion"], "0.3.1");
+        assert_eq!(unchanged["stage"], "install");
+
+        let unknown = partial_install("0.4.0", None, "checksum".into());
+        assert_eq!(unknown["upgraded"], false);
+        assert!(unknown["installedVersion"].is_null());
     }
 }

@@ -58,13 +58,15 @@ async fn list(port: u16) -> Result<Vec<Target>> {
 }
 impl Session {
     pub async fn shutdown(&mut self) {
-        if self._owned.is_none() {
+        // Stop a managed browser before dropping pages: Windows keeps download
+        // files open until the process exits, which would block their removal.
+        let managed = self._owned.take().is_some();
+        if !managed {
             for page in self.pages.values_mut() {
                 let _ = timeout(Duration::from_secs(1), page.detach()).await;
             }
         }
         self.pages.clear();
-        self._owned.take();
     }
     pub async fn targets(&self) -> Result<Value> {
         Ok(serde_json::to_value(list(self.port).await?)?)
@@ -87,7 +89,13 @@ impl Session {
 }
 fn browser() -> Result<PathBuf> {
     if let Some(p) = env::var_os("QPILOT_BROWSER").filter(|p| !p.is_empty()) {
-        return Ok(p.into());
+        let path = PathBuf::from(p);
+        ensure!(
+            path.is_file(),
+            "QPILOT_BROWSER does not exist: {}",
+            path.display()
+        );
+        return Ok(path);
     }
     for dir in env::split_paths(&env::var_os("PATH").unwrap_or_default()) {
         for name in [
@@ -129,7 +137,12 @@ fn browser() -> Result<PathBuf> {
     }
     bail!("Chrome/Edge/Chromium unavailable; set QPILOT_BROWSER")
 }
-pub fn doctor(daemon_running: bool, cache_dir: Option<&Path>) -> Value {
+pub fn doctor(
+    daemon_running: bool,
+    cache_dir: Option<&Path>,
+    cache_error: Option<&str>,
+    skill_status: &str,
+) -> Value {
     let (browser_path, browser_error) = match browser() {
         Ok(p) => (Some(p.display().to_string()), None),
         Err(e) => (None, Some(e.to_string())),
@@ -146,6 +159,8 @@ pub fn doctor(daemon_running: bool, cache_dir: Option<&Path>) -> Value {
         "browserError": browser_error,
         "daemonRunning": daemon_running,
         "cacheDir": cache_dir.map(|p| p.display().to_string()),
+        "cacheError": cache_error,
+        "skillStatus": skill_status,
         "webview2Env": webview2_env,
     })
 }

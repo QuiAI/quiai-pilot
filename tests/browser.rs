@@ -55,7 +55,39 @@ fn serve(mut stream: TcpStream) {
     if BufReader::new(&stream).read_line(&mut line).is_err() {
         return;
     }
-    let (status, body) = if line.contains(" /many ") {
+    if line.contains(" /solid.csv ")
+        || line.contains(" /empty.csv ")
+        || line.contains(" /solid-B.csv ")
+    {
+        let name = line
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .trim_start_matches('/');
+        let body: &[u8] = if name.starts_with("solid") {
+            b"a,b\n1,2\n3,4\n5,6\n"
+        } else {
+            b""
+        };
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Disposition: attachment; filename=\"{name}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(body);
+        return;
+    }
+    let (status, body) = if line.contains(" /downloads ") {
+        (
+            "200 OK",
+            r#"<link rel="icon" href="data:,">
+        <a id="solid" href="/solid.csv">Download A</a>
+        <a id="solidB" href="/solid-B.csv">Download B</a>
+        <a id="empty" href="/empty.csv">Empty</a>
+        <button id="noop" onclick="this.textContent='No request'">Noop</button>
+        <output></output>"#,
+        )
+    } else if line.contains(" /many ") {
         (
             "200 OK",
             r#"<body><script>
@@ -471,4 +503,90 @@ fn cdp_timeout_then_disconnect() {
     );
     assert_eq!(run(2)["error"], "CDP disconnected");
     server.join().unwrap();
+}
+
+#[test]
+fn downloads_are_scoped_verified_and_cleaned() {
+    let url = server();
+    let h = Harness(tempfile::tempdir().unwrap());
+    let downloads = h.0.path().join("downloads");
+    let launch = h.cli(&["launch", "--url", &format!("{url}/downloads")], None, 0);
+    let id = launch["sessionId"].as_str().unwrap();
+    let other = h.cli(&["launch", "--url", &format!("{url}/downloads")], None, 0);
+    let other_id = other["sessionId"].as_str().unwrap();
+    let run = |session: &str, plan, code| {
+        h.cli(&["run", "--session", session, "--stdin"], Some(plan), code)
+    };
+    let toplevel = |path: &Path| {
+        std::fs::read_dir(path)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_dir())
+            .collect::<Vec<_>>()
+    };
+    // #24: a zero-byte attachment must fail with a clear reason.
+    let report = run(
+        id,
+        json!([
+            {"action":"click","locator":{"css":"#empty"}},
+            {"action":"assertDownload","filename":"empty.csv","timeoutMs":3000}
+        ]),
+        1,
+    );
+    assert!(
+        report["steps"][1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("download is empty"),
+        "{report}"
+    );
+    // A non-empty download passes and lands in its own session directory (#26).
+    run(
+        id,
+        json!([
+            {"action":"click","locator":{"css":"#solid"}},
+            {"action":"assertDownload","filename":"solid.csv","timeoutMs":5000}
+        ]),
+        0,
+    );
+    run(
+        other_id,
+        json!([
+            {"action":"click","locator":{"css":"#solidB"}},
+            {"action":"assertDownload","filename":"solid-B.csv","timeoutMs":5000}
+        ]),
+        0,
+    );
+    let dirs = toplevel(&downloads);
+    assert_eq!(dirs.len(), 2, "{dirs:?}");
+    assert_eq!(
+        dirs.iter()
+            .filter(|d| d.join("solid.csv").is_file())
+            .count(),
+        1
+    );
+    assert_eq!(
+        dirs.iter()
+            .filter(|d| d.join("solid-B.csv").is_file())
+            .count(),
+        1
+    );
+    // #25: reusing the same session and filename without a new download must fail.
+    let report = run(
+        id,
+        json!([
+            {"action":"click","locator":{"css":"#noop"}},
+            {"action":"assertText","text":"No request"},
+            {"action":"assertDownload","filename":"solid.csv","timeoutMs":800}
+        ]),
+        1,
+    );
+    assert_eq!(report["steps"][2]["ok"], false, "{report}");
+    // #26: closing one session removes only its downloads.
+    h.cli(&["close", "--session", id], None, 0);
+    let dirs = toplevel(&downloads);
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    assert!(dirs[0].join("solid-B.csv").is_file());
+    h.cli(&["close", "--session", other_id], None, 0);
+    assert!(toplevel(&downloads).is_empty());
 }
