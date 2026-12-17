@@ -102,6 +102,17 @@ fn serve(mut stream: TcpStream) {
         <button onmouseenter="this.dataset.hover='yes'" onclick="if(this.dataset.hover && document.title==='entered'){document.querySelector('output').textContent='Frame '+document.querySelector('input').value}">Frame Save</button>
         <output></output>"#,
         )
+    } else if line.contains(" /shadow ") {
+        (
+            "200 OK",
+            r#"<link rel="icon" href="data:,">
+        <div id="host"></div>
+        <output></output>
+        <script>
+          const root = document.querySelector('#host').attachShadow({mode:'open'});
+          root.innerHTML = '<label>Shadow user<input data-testid="shadow-user" onkeydown="if(event.key===\'Enter\')document.querySelector(\'output\').textContent=\'Shadow \'+this.value"></label>';
+        </script>"#,
+        )
     } else if line.contains(" /many ") {
         (
             "200 OK",
@@ -660,4 +671,32 @@ fn same_origin_frame_penetration() {
         !main["elements"].to_string().contains("Frame Save"),
         "{main}"
     );
+}
+
+// #28: an input inside an open Shadow DOM keeps focus inside its shadow tree,
+// so a document-level activeElement check never matches.
+#[test]
+fn shadow_dom_input_focus() {
+    let h = Harness(tempfile::tempdir().unwrap());
+    let launch = h.cli(
+        &["launch", "--url", &format!("{}/shadow", server())],
+        None,
+        0,
+    );
+    let id = launch["sessionId"].as_str().unwrap();
+    let ax = h.cli(&["inspect", "--session", id], None, 0);
+    assert!(
+        ax["elements"].to_string().contains("textbox Shadow user"),
+        "{ax}"
+    );
+    let report = h.cli(
+        &["run", "--session", id, "--stdin"],
+        Some(json!([
+            {"action":"fill","locator":"@e1","value":"Ada"},
+            {"action":"press","locator":"@e1","key":"Enter"},
+            {"action":"assertText","text":"Shadow Ada"}
+        ])),
+        0,
+    );
+    assert_eq!(report["steps"].as_array().unwrap().len(), 3, "{report}");
 }
