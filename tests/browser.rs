@@ -87,6 +87,21 @@ fn serve(mut stream: TcpStream) {
         <button id="noop" onclick="this.textContent='No request'">Noop</button>
         <output></output>"#,
         )
+    } else if line.contains(" /frames ") {
+        (
+            "200 OK",
+            r#"<link rel="icon" href="data:,">
+        <div style="height:110px">header</div>
+        <iframe name="child" src="/frame-inner" style="margin-left:70px;border:9px solid #333;width:420px;height:240px"></iframe>"#,
+        )
+    } else if line.contains(" /frame-inner ") {
+        (
+            "200 OK",
+            r#"<link rel="icon" href="data:,">
+        <label>Frame user<input data-testid="frame-user" onkeydown="if(event.key==='Enter')document.title='entered'"></label>
+        <button onmouseenter="this.dataset.hover='yes'" onclick="if(this.dataset.hover && document.title==='entered'){document.querySelector('output').textContent='Frame '+document.querySelector('input').value}">Frame Save</button>
+        <output></output>"#,
+        )
     } else if line.contains(" /many ") {
         (
             "200 OK",
@@ -589,4 +604,60 @@ fn downloads_are_scoped_verified_and_cleaned() {
     assert!(dirs[0].join("solid-B.csv").is_file());
     h.cli(&["close", "--session", other_id], None, 0);
     assert!(toplevel(&downloads).is_empty());
+}
+
+#[test]
+fn same_origin_frame_penetration() {
+    let url = server();
+    let h = Harness(tempfile::tempdir().unwrap());
+    let launch = h.cli(&["launch", "--url", &format!("{url}/frames")], None, 0);
+    let id = launch["sessionId"].as_str().unwrap();
+    // Inspect matches the frame by name and by src substring.
+    for frame in ["child", "frame-inner"] {
+        let ax = h.cli(&["inspect", "--session", id, "--frame", frame], None, 0);
+        let elements = ax["elements"].to_string();
+        assert!(elements.contains("textbox Frame user"), "{ax}");
+        assert!(elements.contains("button Frame Save"), "{ax}");
+    }
+    // Handles from a frame inspect can drive a frame run; the click needs
+    // top-level viewport coordinates because the iframe is offset and bordered.
+    let report = h.cli(
+        &["run", "--session", id, "--frame", "child", "--stdin"],
+        Some(json!([
+            {"action":"fill","locator":{"testid":"frame-user"},"value":"Ada"},
+            {"action":"press","key":"Enter"},
+            {"action":"hover","locator":{"role":"button","name":"Frame Save"}},
+            {"action":"click","locator":{"role":"button","name":"Frame Save"}},
+            {"action":"assertText","text":"Frame Ada"}
+        ])),
+        0,
+    );
+    assert_eq!(report["steps"].as_array().unwrap().len(), 5, "{report}");
+    // A frame that does not match reports a clear error.
+    let missing = h.cli(
+        &["run", "--session", id, "--frame", "missing", "--stdin"],
+        Some(json!([{"action":"click","locator":{"css":"button"}}])),
+        1,
+    );
+    assert!(
+        missing["steps"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("frame not found"),
+        "{missing}"
+    );
+    let inspect_missing = h.cli(&["inspect", "--session", id, "--frame", "missing"], None, 2);
+    assert!(
+        inspect_missing["error"]
+            .as_str()
+            .unwrap()
+            .contains("frame not found"),
+        "{inspect_missing}"
+    );
+    // Without --frame the main document remains the default and has no such button.
+    let main = h.cli(&["inspect", "--session", id], None, 0);
+    assert!(
+        !main["elements"].to_string().contains("Frame Save"),
+        "{main}"
+    );
 }

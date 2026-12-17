@@ -52,6 +52,56 @@ impl std::fmt::Display for Disconnected {
 }
 impl std::error::Error for Disconnected {}
 const VISIBLE: &str = "return this.isConnected && this.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) && this.getClientRects().length>0";
+// Same-origin frame resolution and viewport coordinate translation (Issue #8).
+const FRAME_HELPERS: &str = r#"
+const findFrameDoc = (frameMatch) => {
+  if (!frameMatch) return document;
+  const q = String(frameMatch).toLowerCase();
+  const walk = (root) => {
+    for (const f of root.querySelectorAll('iframe,frame')) {
+      const hit = (f.name || '').toLowerCase().includes(q) || (f.src || '').toLowerCase().includes(q);
+      try {
+        const doc = f.contentDocument;
+        if (!doc) continue;
+        if (hit) return doc;
+        const inner = walk(doc);
+        if (inner) return inner;
+      } catch (_) {}
+    }
+    return null;
+  };
+  return walk(document);
+};
+const frameDoc = (frameMatch) => {
+  const doc = findFrameDoc(frameMatch);
+  if (!doc) throw new Error('frame not found');
+  return doc;
+};
+const hitTestInFrames = (el) => {
+  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  const r = el.getBoundingClientRect();
+  let x = r.x + r.width / 2;
+  let y = r.y + r.height / 2;
+  const doc = el.ownerDocument;
+  let hit = doc.elementFromPoint(x, y);
+  while (hit && hit.shadowRoot) {
+    const inner = hit.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  if (!el.contains(hit)) return null;
+  let win = doc.defaultView;
+  while (win && win.frameElement) {
+    const fe = win.frameElement;
+    const fr = fe.getBoundingClientRect();
+    const cs = fe.ownerDocument.defaultView.getComputedStyle(fe);
+    x += fr.x + (parseFloat(cs.borderLeftWidth) || 0);
+    y += fr.y + (parseFloat(cs.borderTopWidth) || 0);
+    win = win.parent;
+  }
+  return [x, y];
+};
+"#;
 const DOM_HELPERS: &str = r#"
 const ROLES=new Set(["button","link","searchbox","textbox","checkbox","radio","combobox","switch","menuitem","slider","option","tab","listbox","spinbutton","treeitem","menuitemcheckbox","menuitemradio","togglebutton","DisclosureTriangle"]);
 const roleOf=el=>{
@@ -94,7 +144,7 @@ const labelText=el=>{
 const nameOf=el=>{
   const ids=el.getAttribute?.("aria-labelledby");
   if(ids){
-    const t=clean(ids.split(/\s+/).map(id=>document.getElementById(id)?.textContent||"").join(" "));
+    const t=clean(ids.split(/\s+/).map(id=>el.ownerDocument.getElementById(id)?.textContent||"").join(" "));
     if(t)return t;
   }
   const al=clean(el.getAttribute?.("aria-label"));
@@ -349,6 +399,25 @@ impl Page {
         ensure!(v["exceptionDetails"].is_null(), "script evaluation failed");
         Ok(v["result"]["value"].clone())
     }
+    async fn eval_in(&mut self, frame: Option<&str>, body: &str) -> Result<Value> {
+        let js = format!(
+            "(()=>{{{FRAME_HELPERS}const doc=frameDoc({});{body}}})()",
+            json!(frame)
+        );
+        let v = self
+            .call(
+                "Runtime.evaluate",
+                json!({"expression":js,"returnByValue":true}),
+            )
+            .await?;
+        if let Some(err) = Self::eval_exception(&v) {
+            if err.contains("frame not found") {
+                bail!("frame not found");
+            }
+            bail!("script evaluation failed");
+        }
+        Ok(v["result"]["value"].clone())
+    }
     pub async fn navigate(&mut self, url: &str) -> Result<()> {
         let r = self.call("Page.navigate", json!({"url":url})).await?;
         ensure!(r["errorText"].is_null(), "navigation: {}", r["errorText"]);
@@ -374,12 +443,18 @@ impl Page {
         .await
         .context("navigation timeout")?
     }
-    pub async fn inspect(&mut self, query: Option<String>, scope: Option<String>) -> Result<Value> {
+    pub async fn inspect(
+        &mut self,
+        query: Option<String>,
+        scope: Option<String>,
+        frame: Option<String>,
+    ) -> Result<Value> {
         let query = query.unwrap_or_default().to_lowercase();
         let js = format!(
-            "(()=>{{{DOM_HELPERS}const q={q},sc={sc};const root=sc?document.querySelector(sc):(document.body||document.documentElement);if(!root)return{{error:'scope not found'}};const kept=[],items=[];let more=false;const walk=n=>{{for(let el=n.firstElementChild;el;el=el.nextElementSibling){{const role=roleOf(el);if(ROLES.has(role)&&isVisible(el)){{const name=nameOf(el);if(!q||(role+' '+name).toLowerCase().includes(q)){{if(items.length>=20){{more=true;return true}}kept.push(el);items.push([role,name,Boolean(el.disabled||el.getAttribute('aria-disabled')==='true'),Boolean(el.checked||el.getAttribute('aria-checked')==='true')])}}}}if(el.shadowRoot&&walk(el.shadowRoot))return true;if(walk(el))return true}}return false}};walk(root);globalThis[Symbol.for('qpilot.handles')]=kept;return{{items,more}}}})()",
+            "(()=>{{{DOM_HELPERS}{FRAME_HELPERS}const q={q},sc={sc};const doc=findFrameDoc({fr});if(!doc)return{{error:'frame not found'}};const root=sc?doc.querySelector(sc):(doc.body||doc.documentElement);if(!root)return{{error:'scope not found'}};const kept=[],items=[];let more=false;const walk=n=>{{for(let el=n.firstElementChild;el;el=el.nextElementSibling){{const role=roleOf(el);if(ROLES.has(role)&&isVisible(el)){{const name=nameOf(el);if(!q||(role+' '+name).toLowerCase().includes(q)){{if(items.length>=20){{more=true;return true}}kept.push(el);items.push([role,name,Boolean(el.disabled||el.getAttribute('aria-disabled')==='true'),Boolean(el.checked||el.getAttribute('aria-checked')==='true')])}}}}if(el.shadowRoot&&walk(el.shadowRoot))return true;if(walk(el))return true}}return false}};walk(root);globalThis[Symbol.for('qpilot.handles')]=kept;return{{items,more}}}})()",
             q = json!(query),
             sc = json!(scope),
+            fr = json!(frame),
         );
         let r = self
             .call(
@@ -424,13 +499,25 @@ impl Page {
             || s.contains("Cannot find context with specified id")
             || s.contains("Could not find object with given id")
     }
-    async fn locate(&mut self, loc: &Locator) -> Result<Option<String>> {
+    fn eval_exception(v: &Value) -> Option<String> {
+        let details = &v["exceptionDetails"];
+        if details.is_null() {
+            return None;
+        }
+        let text = details["exception"]["description"]
+            .as_str()
+            .or_else(|| details["text"].as_str())
+            .unwrap_or("script error");
+        Some(text.lines().next().unwrap_or(text).to_owned())
+    }
+    async fn locate(&mut self, loc: &Locator, frame: Option<&str>) -> Result<Option<String>> {
         if matches!(loc, Locator::Handle(_)) {
             ensure!(
                 self.history.lock().unwrap().loader == self.inspected_loader,
                 "document changed; inspect again"
             );
         }
+        let doc = format!("const doc=frameDoc({});", json!(frame));
         let js = match loc {
             Locator::Handle(key) => {
                 let idx = *self
@@ -440,17 +527,22 @@ impl Page {
                 format!("globalThis[Symbol.for('qpilot.handles')]?.[{idx}]??null")
             }
             Locator::Role { role, name } => format!(
-                "(()=>{{{DOM_HELPERS}const r={r},nm={nm};const walk=n=>{{for(let el=n.firstElementChild;el;el=el.nextElementSibling){{if(roleOf(el)===r&&nameOf(el)===nm)return el;if(el.shadowRoot){{const s=walk(el.shadowRoot);if(s)return s}}const c=walk(el);if(c)return c}}return null}};return walk(document.body||document.documentElement)}})()",
+                "(()=>{{{DOM_HELPERS}{FRAME_HELPERS}{doc}const r={r},nm={nm};const walk=n=>{{for(let el=n.firstElementChild;el;el=el.nextElementSibling){{if(roleOf(el)===r&&nameOf(el)===nm)return el;if(el.shadowRoot){{const s=walk(el.shadowRoot);if(s)return s}}const c=walk(el);if(c)return c}}return null}};return walk(doc.body||doc.documentElement)}})()",
                 r = json!(role),
                 nm = json!(name),
             ),
-            Locator::Css { css } => format!("document.querySelector({})", json!(css)),
+            Locator::Css { css } => {
+                format!(
+                    "(()=>{{{FRAME_HELPERS}{doc}return doc.querySelector({})}})()",
+                    json!(css)
+                )
+            }
             Locator::Test { testid } => format!(
-                "Array.from(document.querySelectorAll('[data-testid]')).find(e=>e.dataset.testid==={})",
+                "(()=>{{{FRAME_HELPERS}{doc}return Array.from(doc.querySelectorAll('[data-testid]')).find(e=>e.dataset.testid==={})}})()",
                 json!(testid)
             ),
             Locator::Text { text } => format!(
-                "Array.from(document.querySelectorAll('body *')).reverse().find(e=>e.checkVisibility()&&e.innerText?.includes({}))",
+                "(()=>{{{FRAME_HELPERS}{doc}return Array.from(doc.querySelectorAll('body *')).reverse().find(e=>e.checkVisibility()&&e.innerText?.includes({}))}})()",
                 json!(text)
             ),
         };
@@ -460,7 +552,12 @@ impl Page {
                 json!({"expression":js,"objectGroup":"step"}),
             )
             .await?;
-        ensure!(r["exceptionDetails"].is_null(), "invalid selector");
+        if let Some(err) = Self::eval_exception(&r) {
+            if err.contains("frame not found") {
+                bail!("frame not found");
+            }
+            bail!("invalid selector");
+        }
         Ok(r["result"]["objectId"].as_str().map(String::from))
     }
     fn element_params(id: &str, body: &str) -> Value {
@@ -497,6 +594,7 @@ impl Page {
         cwd: &Path,
         checked: &mut HashSet<String>,
         download_since: u64,
+        frame: Option<&str>,
     ) -> Result<bool> {
         let locator =
             match op {
@@ -554,7 +652,7 @@ impl Page {
                     path,
                     paths,
                 } => {
-                    let Some(id) = self.locate(locator).await? else {
+                    let Some(id) = self.locate(locator, frame).await? else {
                         return Ok(false);
                     };
                     if self
@@ -624,7 +722,7 @@ impl Page {
         );
         let mut id = String::new();
         if let Some(loc) = locator {
-            let Some(object) = self.locate(loc).await? else {
+            let Some(object) = self.locate(loc, frame).await? else {
                 return Ok(hidden);
             };
             id = object;
@@ -654,7 +752,8 @@ impl Page {
                 ..
             } => {
                 let v = if id.is_empty() {
-                    self.eval("document.body?.innerText").await?
+                    self.eval_in(frame, "return doc.body?.innerText??null")
+                        .await?
                 } else {
                     self.element(&id, "return this.value ?? this.innerText")
                         .await?
@@ -665,13 +764,7 @@ impl Page {
                 let p = self
                     .element(
                         &id,
-                        r#"
-                    this.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
-                    const r=this.getBoundingClientRect(), x=r.x+r.width/2, y=r.y+r.height/2;
-                    let el=document.elementFromPoint(x,y);
-                    while(el&&el.shadowRoot){const inner=el.shadowRoot.elementFromPoint(x,y);if(!inner||inner===el)break;el=inner;}
-                    return this.contains(el) ? [x,y] : null;
-                "#,
+                        &format!("{FRAME_HELPERS}\nreturn hitTestInFrames(this);"),
                     )
                     .await?;
                 if p.is_null() {
@@ -701,13 +794,14 @@ impl Page {
                         r#"
                     if(this.readOnly)return false;
                     this.focus();
+                    const doc=this.ownerDocument;
                     if(this.isContentEditable){
-                        const r=document.createRange();
+                        const r=doc.createRange();
                         r.selectNodeContents(this);
-                        getSelection().removeAllRanges();
-                        getSelection().addRange(r);
+                        doc.getSelection().removeAllRanges();
+                        doc.getSelection().addRange(r);
                     }else this.select();
-                    return document.activeElement===this;
+                    return doc.activeElement===this;
                 "#,
                     )
                     .await?;
@@ -723,7 +817,10 @@ impl Page {
             Press { key, .. } => {
                 if !id.is_empty()
                     && self
-                        .element(&id, "this.focus();return document.activeElement===this")
+                        .element(
+                            &id,
+                            "this.focus();return this.ownerDocument.activeElement===this",
+                        )
                         .await?
                         != true
                 {
@@ -775,6 +872,7 @@ impl Page {
         step: &Step,
         cwd: &Path,
         download_since: u64,
+        frame: Option<&str>,
     ) -> Result<Option<PathBuf>> {
         if let Screenshot { path } = &step.op {
             return self.capture(cwd, path.as_deref()).await.map(Some);
@@ -783,7 +881,7 @@ impl Page {
         loop {
             ensure!(!self.replies.is_closed(), Disconnected);
             let attempt = self
-                .attempt(&step.op, cwd, &mut checked, download_since)
+                .attempt(&step.op, cwd, &mut checked, download_since, frame)
                 .await;
             match attempt {
                 Ok(true) => return Ok(None),
@@ -794,14 +892,19 @@ impl Page {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     }
-    pub async fn run(&mut self, steps: Vec<Step>, cwd: &Path) -> Result<Value> {
+    pub async fn run(
+        &mut self,
+        steps: Vec<Step>,
+        cwd: &Path,
+        frame: Option<String>,
+    ) -> Result<Value> {
         let mut reports = vec![];
         let download_since = self.history.lock().unwrap().download_seq;
         for step in steps {
             let start = Instant::now();
             let result = timeout(
                 Duration::from_millis(step.ms),
-                self.execute(&step, cwd, download_since),
+                self.execute(&step, cwd, download_since, frame.as_deref()),
             )
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("timeout after {} ms", step.ms)));

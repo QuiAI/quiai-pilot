@@ -65,17 +65,19 @@ Harness 使用说明见 [SKILL.md](SKILL.md)。除 `qpilot skill` 的 Markdown �
 - `qpilot targets --session SID --json` 实时刷新会话下所有活跃 `page`/`webview` 目标；`qpilot logs --session SID [--stream stdout|stderr] [--tail 50] --json` 读取脱敏进程日志缓冲。
 - `qpilot doctor --json` 免启动 Daemon 自检浏览器、版本、缓存目录、Daemon 状态与 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`。`QPILOT_BROWSER` 指向不存在的文件时 `browser` 为 null 且 `browserError` 给出原因；缓存不可用时返回 `cacheError`；`skillStatus` 为 `current`、`stale` 或 `missing`。
 - `qpilot repl`：保持单条回环长连接，逐行读取 NDJSON（`{"args":[...],"steps":[...]}`）并逐行返回 JSON，适合 AI 边观察边决策的探索式操作。
+- `qpilot events` 持续输出脱敏的 NDJSON 生命周期事件（schema `qpilot.event.v1`，包含 `session.opened`、`inspect.finished`、`run.finished`、`session.closed` 等）。设置 `QPILOT_EVENT_SINK=127.0.0.1:9400` 后 Daemon 也会把同样的事件推送到该 TCP 地址，供外部遥测卫星订阅。仓库附带零依赖示例 `examples/satellite-telemetry.py`：`python3 examples/satellite-telemetry.py 9400` 启动后，用 `QPILOT_EVENT_SINK=127.0.0.1:9400 qpilot launch ...` 即可实时聚合会话、检查、运行与失败计数。
 - `launch --url URL` 使用独立临时用户目录，默认 `--headless`，可选 `--headed`。先连接空白页，启用监听和 IPC 脚本后再导航。
 - `launch --app /path/to/executable` 或 `launch --cmd "electron ."` 默认追加 `--remote-debugging-port=端口`，同时设置 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 和 `QPILOT_CDP_PORT`，采集 stdout、stderr。cmd 按 shell 引号规则拆分，不运行管道或 shell 展开。Windows 路径优先用 app。使用前台进程，普通 HTTP 服务配合 --url。应用需要实际提供 CDP，Tauri 主要适用于 Windows WebView2，WKWebView 和 WebKitGTK 不提供 Chromium CDP。
 - 包装命令可指定传参位置。例如 `qpilot launch --cmd "npm run dev -- --remote-debugging-port={port}"` 会替换占位符，且不再追加参数。若程序读取 WebView2 参数或端口环境变量，可用 `qpilot launch --cmd "cargo tauri dev" --port-env-only`。两种模式互斥，启动的应用仍须在该端口提供 CDP。
 - `attach --port PORT` 只连接本机已有目标，不接管原进程或其日志。launch 和 attach 返回 sessionId、cdpPort 和 targets 数组，条目为 id、title、url。
 - `qpilot sessions --json` 列出当前 Daemon 持有的会话。`sessions` 数组按 `sessionId` 排序，每项仅含 `sessionId` 和 `cdpPort`。连接不到 Daemon 时返回 `{"ok":true,"sessions":[]}`，不会启动新进程。
 - inspect 和 run 可加 `--target ID`，默认选择首个页面。inspect 通过单次页面 JS 评估筛选可见交互控件并穿透 open Shadow DOM，支持 `--query` 与 `--scope <css>` 局部限定，对禁用/选中控件按需附加 `[disabled]`/`[checked]` 标记（每次最多 20 项，more 为 true 时可用 `--query` 或 `--scope` 缩小范围）。句柄属于该页面最近一次检查，文档切换后失效。
+- inspect 和 run 可加 `--frame <匹配值>` 穿透同源 `iframe` / 微前端子应用：按 `name` 或 `src` 子串递归查找同源 `iframe` 文档，不传时默认主文档，传入但未命中返回 `frame not found`。跨域 `iframe` 自动跳过。定位、断言与点击/悬停坐标换算（逐层累加 `frameElement` 的偏移和边框）都在目标文档内完成。只支持同源 `iframe`，跨进程 OOPIF 暂不支持。
 - `close --session SID` 释放指定会话，`close --all` 释放同一 Daemon 的全部会话。托管程序用 Unix 进程组或 Windows Job Object 回收，主动脱离进程组的外部服务不受管理。
 
 ## 计划格式
 
-`qpilot run --session SID plan.json --json` 或 `--stdin`。输入为非空 JSON 数组，在执行前整批校验。每项必填 action，可选 timeoutMs（默认 5000，范围 1 到 120000）。条件未满足时轮询。定位和文本检索主要面向主文档。locator 取以下任一种，建议唯一定位。
+`qpilot run --session SID plan.json --json` 或 `--stdin`。输入为非空 JSON 数组，在执行前整批校验。每项必填 action，可选 timeoutMs（默认 5000，范围 1 到 120000）。条件未满足时轮询。定位和文本检索面向主文档，传 `--frame <name 或 src>` 时改在匹配的同源 iframe 文档内进行。locator 取以下任一种，建议唯一定位。
 
 ```json
 ["@e1", {"testid":"save"}, {"role":"button","name":"Save"}, {"text":"保存"}, {"css":"#save"}]
@@ -134,6 +136,15 @@ testid 匹配 data-testid，role 和 name 精确匹配。文本定位、文本�
 - Page.addScriptToEvaluateOnNewDocument 在新文档脚本前安装临时代理，现有页面也尝试即时安装。代理转发原调用，保留 this、返回值和异常。支持可写的 ipcRenderer、electron.ipcRenderer、electronAPI、__TAURI_INTERNALS__、__TAURI__.core、__TAURI__.tauri 等对象上的 invoke。对被冻结的普通桥对象，若其引用允许替换，会临时使用带 invoke 代理的冻结副本，引用身份会变化。无法追溯连接前的调用，也无法访问隔离世界、不可替换的只读桥或仅模块内部可见的函数。此时可用 assertLog 检查已有日志。不会自动重载已有页面或改写业务文件。
 - 在调用 CLI 的环境中一次性展开 JSON 字符串里的 `${NAME}`。缺少变量返回 2。所有非空模板值及常见敏感环境变量的原文在日志和 JSON 摘要中脱敏。日志只在内存中匹配。不要把秘密写进命令参数或文件名。截图保留原始画面，编码或变形后的值无法保证脱敏。只运行可信计划。
 - Daemon 监听 127.0.0.1 随机端口，临时令牌写入用户缓存下 quiteer-pilot/state.json。运行环境须允许回环 TCP 和创建子进程。首次调用前可设置 QPILOT_CACHE（独立私有目录）、QPILOT_BROWSER（浏览器路径）、QPILOT_IDLE_SECS（空闲秒数，默认 300）。仅在可信隔离环境中且 Chromium 自身沙箱不可用时才考虑 QPILOT_NO_SANDBOX=1。
+
+### 同源 iframe 穿透
+
+微前端（如 Wujie）通常在同一个页面内嵌同源 `iframe`。给 `inspect` 或 `run` 传 `--frame` 即可按 `name` 或 `src` 子串匹配目标文档，支持嵌套查找：
+
+```sh
+qpilot inspect --session SID --frame child --query Save --json
+echo '[{"action":"fill","locator":{"testid":"frame-user"},"value":"Ada"},{"action":"click","locator":{"role":"button","name":"Save"}}]' | qpilot run --session SID --frame child --stdin --json
+```
 
 ## 验证
 
