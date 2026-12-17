@@ -157,7 +157,10 @@ struct Request {
 struct State {
     port: u16,
     token: String,
+    #[serde(default)]
+    protocol: u8,
 }
+const PROTOCOL: u8 = 2;
 fn cache() -> Result<PathBuf> {
     let path = env::var_os("QPILOT_CACHE")
         .map(PathBuf::from)
@@ -166,13 +169,17 @@ fn cache() -> Result<PathBuf> {
     fs::create_dir_all(&path)?;
     Ok(path)
 }
-fn connect() -> Result<(TcpStream, String)> {
+fn connect_state() -> Result<(TcpStream, State)> {
     let s: State = serde_json::from_slice(&fs::read(cache()?.join("state.json"))?)?;
     let stream = TcpStream::connect_timeout(
         &(Ipv4Addr::LOCALHOST, s.port).into(),
         Duration::from_millis(250),
     )?;
     let _ = stream.set_nodelay(true);
+    Ok((stream, s))
+}
+fn connect() -> Result<(TcpStream, String)> {
+    let (stream, s) = connect_state()?;
     Ok((stream, s.token))
 }
 // A caller capturing stdout waits for EOF. Windows can inherit the original
@@ -201,8 +208,8 @@ fn isolate_cli_pipes() -> io::Result<()> {
     }
     Ok(())
 }
-fn ensure_daemon() -> Result<(TcpStream, String)> {
-    match connect() {
+fn ensure_daemon_state() -> Result<(TcpStream, State)> {
+    match connect_state() {
         Ok(pair) => Ok(pair),
         Err(_) => {
             let mut cmd = Command::new(env::current_exe()?);
@@ -225,7 +232,7 @@ fn ensure_daemon() -> Result<(TcpStream, String)> {
                 .spawn()?;
             let start = Instant::now();
             loop {
-                if let Ok(pair) = connect() {
+                if let Ok(pair) = connect_state() {
                     return Ok(pair);
                 }
                 if start.elapsed() > Duration::from_secs(3) {
@@ -235,6 +242,10 @@ fn ensure_daemon() -> Result<(TcpStream, String)> {
             }
         }
     }
+}
+fn ensure_daemon() -> Result<(TcpStream, String)> {
+    let (stream, s) = ensure_daemon_state()?;
+    Ok((stream, s.token))
 }
 fn exchange(
     stream: &mut TcpStream,
@@ -247,7 +258,8 @@ fn exchange(
     stream.write_all(&data)?;
     stream.flush()?;
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    let n = reader.read_line(&mut line)?;
+    ensure!(n > 0, "daemon closed connection (stream EOF)");
     Ok(serde_json::from_str(&line)?)
 }
 #[derive(Deserialize)]
@@ -255,12 +267,8 @@ struct ReplInput {
     args: Vec<String>,
     steps: Option<Value>,
 }
-fn repl_line(
-    line: &str,
-    stream: &mut TcpStream,
-    reader: &mut io::BufReader<TcpStream>,
-    token: &str,
-) -> Result<Value> {
+type ReplConn = (TcpStream, io::BufReader<TcpStream>, String);
+fn repl_line(line: &str, conn: &mut Option<ReplConn>) -> Result<Value> {
     let input: ReplInput = serde_json::from_str(line)?;
     let argv = std::iter::once("qpilot".to_owned()).chain(input.args);
     let cli = Cli::try_parse_from(argv)?;
@@ -285,14 +293,29 @@ fn repl_line(
             } else {
                 vec![]
             };
+            if conn.is_none() {
+                let (stream, state) = ensure_daemon_state()?;
+                ensure!(
+                    state.protocol >= PROTOCOL,
+                    "daemon protocol {} is too old for repl; restart with close --all",
+                    state.protocol
+                );
+                let reader = io::BufReader::new(stream.try_clone()?);
+                *conn = Some((stream, reader, state.token));
+            }
+            let (stream, reader, token) = conn.as_mut().unwrap();
             let req = Request {
-                token: token.to_owned(),
+                token: token.clone(),
                 action,
                 cwd: env::current_dir()?,
                 steps,
                 secrets,
             };
-            exchange(stream, reader, &req)
+            let res = exchange(stream, reader, &req);
+            if res.is_err() {
+                *conn = None;
+            }
+            res
         }
     }
 }
@@ -321,15 +344,14 @@ fn events_stream() -> Result<()> {
     Ok(())
 }
 fn repl() -> Result<()> {
-    let (mut stream, token) = ensure_daemon()?;
-    let mut reader = io::BufReader::new(stream.try_clone()?);
+    let mut conn: Option<ReplConn> = None;
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
-        let reply = repl_line(&line, &mut stream, &mut reader, &token).unwrap_or_else(failure);
+        let reply = repl_line(&line, &mut conn).unwrap_or_else(failure);
         writeln!(out, "{reply}")?;
         out.flush()?;
     }
@@ -582,6 +604,7 @@ async fn daemon() -> Result<()> {
     let state = State {
         port: listener.local_addr()?.port(),
         token: Uuid::new_v4().to_string(),
+        protocol: PROTOCOL,
     };
     let path = dir.join("state.json");
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
