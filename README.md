@@ -24,6 +24,8 @@ irm https://raw.githubusercontent.com/TaiAiAc/quiteer-pilot/main/scripts/install
 
 默认安装到 `%LOCALAPPDATA%\Programs\qpilot` 并加入用户 PATH。两套脚本均可用环境变量 `QPILOT_INSTALL_DIR` 指定目录，指定后自行配置 PATH。离线安装时把对应归档和 SHA256SUMS.txt 放在同一目录，设置 `QPILOT_RELEASE_DIR` 指向该目录后运行本地脚本。
 
+运行 `qpilot upgrade --check --json` 只检查最新正式版，运行 `qpilot upgrade --with-skill` 原地升级并覆盖默认目录的 Skill，已是最新版时也会刷新 Skill。
+
 ### 使用 Cargo
 
 已安装稳定版 Rust 时，可从 GitHub 全局安装。
@@ -146,4 +148,4 @@ cargo build --release --locked
 
 ## 发布
 
-推送 `v*` 标签触发 [Release](.github/workflows/release.yml)。流水线构建 Windows x64、Linux x64、macOS arm64 和 x64 的归档，逐平台执行安装测试，再生成 SHA256SUMS.txt 并发布 GitHub Release。手动运行工作流或在 main 修改安装脚本、发布工作流只生成测试产物，不会创建正式版本。
+推送与 Cargo.toml 版本一致的 `vX.Y.Z` 标签触发 [Release](.github/workflows/release.yml)。请勿提前在 GitHub 手动发布空版本，否则 Latest 下载链接会失效。流水线构建 Windows x64、Linux x64、macOS arm64 和 x64 的归档，逐平台执行安装测试，再将四个包和 SHA256SUMS.txt 上传到草稿，回读核对无误后才发布为 Latest。手动运行工作流或在 main 修改安装脚本、发布工作流只生成测试产物，不会创建正式版本。

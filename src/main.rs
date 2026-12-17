@@ -5,6 +5,7 @@ mod observe;
 mod plan;
 mod skill;
 mod template;
+mod upgrade;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,16 @@ enum Action {
         /// Replace a different SKILL.md in the destination directory
         #[arg(long)]
         force: bool,
+    },
+    /// Upgrade this executable from the latest GitHub release
+    #[serde(skip)]
+    Upgrade {
+        /// Only check for updates, without changing the executable or Skill
+        #[arg(long)]
+        check: bool,
+        /// Overwrite the default Skill with the installed version's copy
+        #[arg(long)]
+        with_skill: bool,
     },
     /// Keep one persistent connection to the daemon and process NDJSON commands
     #[serde(skip)]
@@ -256,6 +267,7 @@ fn repl_line(
     match cli.action {
         Action::Skill => Ok(json!({"ok":true,"skill":skill::TEXT})),
         Action::InstallSkill { dir, force } => skill::install(dir, force),
+        Action::Upgrade { .. } => bail!("upgrade unsupported inside repl"),
         Action::Doctor => Ok(doctor()),
         Action::Repl => bail!("nested repl unsupported"),
         Action::Events => bail!("events stream unsupported inside repl"),
@@ -392,6 +404,9 @@ fn main() {
             Action::InstallSkill { dir, force } => {
                 skill::install(dir, force).unwrap_or_else(failure)
             }
+            Action::Upgrade { check, with_skill } => {
+                upgrade::run(check, with_skill).unwrap_or_else(failure)
+            }
             Action::Doctor => doctor(),
             Action::Repl => {
                 if let Err(e) = repl() {
@@ -420,9 +435,10 @@ async fn handle(req: Request, sessions: Sessions, bus: &events::Bus) -> Result<V
     match req.action {
         Action::Skill
         | Action::InstallSkill { .. }
+        | Action::Upgrade { .. }
         | Action::Repl
-        | Action::Doctor
-        | Action::Events => {
+        | Action::Events
+        | Action::Doctor => {
             bail!("local command")
         }
         a @ (Action::Launch { .. } | Action::Attach { .. }) => {
