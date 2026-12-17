@@ -105,6 +105,9 @@ enum Action {
         query: Option<String>,
         #[arg(long)]
         scope: Option<String>,
+        /// Match a same-origin iframe by frame name or src substring
+        #[arg(long)]
+        frame: Option<String>,
     },
     #[command(group=clap::ArgGroup::new("input").required(true).args(["file","stdin"]))]
     /// Execute a JSON array from a file or stdin, stopping at the first failure
@@ -113,6 +116,9 @@ enum Action {
         session: String,
         #[arg(long)]
         target: Option<String>,
+        /// Match a same-origin iframe by frame name or src substring
+        #[arg(long)]
+        frame: Option<String>,
         file: Option<PathBuf>,
         #[arg(long)]
         stdin: bool,
@@ -160,7 +166,7 @@ struct State {
     #[serde(default)]
     protocol: u8,
 }
-const PROTOCOL: u8 = 2;
+const PROTOCOL: u8 = 3;
 fn cache() -> Result<PathBuf> {
     let path = env::var_os("QPILOT_CACHE")
         .map(PathBuf::from)
@@ -371,7 +377,7 @@ fn client(action: Action) -> Result<Value> {
     } else {
         vec![]
     };
-    let (mut stream, token) = match connect() {
+    let (mut stream, state) = match connect_state() {
         Ok(pair) => pair,
         Err(_) if matches!(action, Action::Sessions) => {
             return Ok(json!({"ok":true,"sessions":[]}));
@@ -379,11 +385,18 @@ fn client(action: Action) -> Result<Value> {
         Err(_) if matches!(action, Action::Close { all: true, .. }) => {
             return Ok(json!({"ok":true,"closed":0}));
         }
-        Err(_) => ensure_daemon()?,
+        Err(_) => ensure_daemon_state()?,
     };
+    if !matches!(action, Action::Close { .. } | Action::Sessions) {
+        ensure!(
+            state.protocol >= PROTOCOL,
+            "daemon protocol {} is too old; restart with qpilot close --all",
+            state.protocol
+        );
+    }
     let mut reader = io::BufReader::new(stream.try_clone()?);
     let req = Request {
-        token,
+        token: state.token,
         action,
         cwd: env::current_dir()?,
         steps,
@@ -545,19 +558,20 @@ async fn handle(req: Request, sessions: Sessions, bus: &events::Bus) -> Result<V
                         target,
                         query,
                         scope,
+                        frame,
                         ..
                     } => {
                         active
                             .page(target.clone())
                             .await?
-                            .inspect(query.clone(), scope.clone())
+                            .inspect(query.clone(), scope.clone(), frame.clone())
                             .await
                     }
-                    Action::Run { target, .. } => {
+                    Action::Run { target, frame, .. } => {
                         active
                             .page(target.clone())
                             .await?
-                            .run(req.steps, &req.cwd)
+                            .run(req.steps, &req.cwd, frame.clone())
                             .await
                     }
                     Action::Targets { .. } => {
