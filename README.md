@@ -24,7 +24,7 @@ irm https://raw.githubusercontent.com/TaiAiAc/quiteer-pilot/main/scripts/install
 
 默认安装到 `%LOCALAPPDATA%\Programs\qpilot` 并加入用户 PATH。两套脚本均可用环境变量 `QPILOT_INSTALL_DIR` 指定目录，指定后自行配置 PATH。离线安装时把对应归档和 SHA256SUMS.txt 放在同一目录，设置 `QPILOT_RELEASE_DIR` 指向该目录后运行本地脚本。
 
-运行 `qpilot upgrade --check --json` 只检查最新正式版，运行 `qpilot upgrade --with-skill` 原地升级并覆盖默认目录的 Skill，已是最新版时也会刷新 Skill。
+运行 `qpilot upgrade --check --json` 只检查最新正式版，运行 `qpilot upgrade --with-skill` 原地升级并覆盖默认目录的 Skill，已是最新版时也会刷新 Skill。二进制已替换但 Skill 刷新失败时仍以退出码 2 返回 `ok:false`，同时带 `upgraded:true`、`installedVersion` 和 `stage:"skill"`，可只重试 Skill。
 
 ### 使用 Cargo
 
@@ -63,7 +63,7 @@ Harness 使用说明见 [SKILL.md](SKILL.md)。除 `qpilot skill` 的 Markdown �
 ## 启动和感知
 
 - `qpilot targets --session SID --json` 实时刷新会话下所有活跃 `page`/`webview` 目标；`qpilot logs --session SID [--stream stdout|stderr] [--tail 50] --json` 读取脱敏进程日志缓冲。
-- `qpilot doctor --json` 免启动 Daemon 自检浏览器、版本、缓存目录、Daemon 状态与 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`。
+- `qpilot doctor --json` 免启动 Daemon 自检浏览器、版本、缓存目录、Daemon 状态与 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`。`QPILOT_BROWSER` 指向不存在的文件时 `browser` 为 null 且 `browserError` 给出原因；缓存不可用时返回 `cacheError`；`skillStatus` 为 `current`、`stale` 或 `missing`。
 - `qpilot repl`：保持单条回环长连接，逐行读取 NDJSON（`{"args":[...],"steps":[...]}`）并逐行返回 JSON，适合 AI 边观察边决策的探索式操作。
 - `launch --url URL` 使用独立临时用户目录，默认 `--headless`，可选 `--headed`。先连接空白页，启用监听和 IPC 脚本后再导航。
 - `launch --app /path/to/executable` 或 `launch --cmd "electron ."` 默认追加 `--remote-debugging-port=端口`，同时设置 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 和 `QPILOT_CDP_PORT`，采集 stdout、stderr。cmd 按 shell 引号规则拆分，不运行管道或 shell 展开。Windows 路径优先用 app。使用前台进程，普通 HTTP 服务配合 --url。应用需要实际提供 CDP，Tauri 主要适用于 Windows WebView2，WKWebView 和 WebKitGTK 不提供 Chromium CDP。
@@ -100,7 +100,7 @@ testid 匹配 data-testid，role 和 name 精确匹配。文本定位、文本�
 | assertIpc | channel 精确匹配 invoke 首个参数，可选 contains 匹配其余参数的 JSON |
 | assertLog | contains，可选 stream 为 stdout 或 stderr，默认任一路 |
 | handleDialog | 可选 accept（默认 true）与 promptText。等待并接管 alert、confirm 或 prompt 原生弹窗 |
-| assertDownload | 可选 filename、url 与 completed（默认 true）。按子串匹配建议文件名或下载地址，校验下载完成 |
+| assertDownload | 可选 filename、url 与 completed（默认 true）。按子串匹配建议文件名或下载地址，只认本次 `run` 开始后的下载；completed 时还要求实际收到非空内容，零字节导出直接报错 |
 | screenshot | 可选 path，扩展名 png、jpg 或 jpeg。相对路径基于调用目录。默认及失败截图为用户缓存中的唯一 JPEG |
 
 ### 下拉选择和多文件上传

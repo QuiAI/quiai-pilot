@@ -392,9 +392,25 @@ fn client(action: Action) -> Result<Value> {
     exchange(&mut stream, &mut reader, &req)
 }
 fn doctor() -> Value {
-    let cache_dir = cache().ok();
+    let (cache_dir, cache_error) = match cache() {
+        Ok(dir) => (Some(dir), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
     let daemon_running = connect().is_ok();
-    browser::doctor(daemon_running, cache_dir.as_deref())
+    let skill_status = dirs::home_dir()
+        .map(|h| h.join(".agents/skills/quiteer-pilot/SKILL.md"))
+        .map(|p| match fs::read_to_string(p) {
+            Ok(text) if text == skill::TEXT => "current",
+            Ok(_) => "stale",
+            Err(_) => "missing",
+        })
+        .unwrap_or("missing");
+    browser::doctor(
+        daemon_running,
+        cache_dir.as_deref(),
+        cache_error.as_deref(),
+        skill_status,
+    )
 }
 fn failure(e: anyhow::Error) -> Value {
     json!({"ok":false,"error":format!("{e:#}")})
