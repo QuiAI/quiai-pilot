@@ -103,6 +103,14 @@ pub enum ActionKind {
         #[serde(default = "default_true")]
         completed: bool,
     },
+    SetViewport {
+        width: u32,
+        height: u32,
+        #[serde(rename = "deviceScaleFactor")]
+        device_scale_factor: Option<f64>,
+        #[serde(default)]
+        mobile: bool,
+    },
     Screenshot {
         path: Option<PathBuf>,
     },
@@ -264,6 +272,17 @@ pub fn parse(data: &[u8], secrets: &mut template::Secrets) -> Result<Vec<Step>> 
                 }
                 Condition::Text => value.as_ref().is_some_and(|v| !v.is_empty()),
             },
+            SetViewport {
+                width,
+                height,
+                device_scale_factor,
+                ..
+            } => {
+                (100..=7680).contains(width)
+                    && (100..=4320).contains(height)
+                    && device_scale_factor
+                        .is_none_or(|d| d.is_finite() && d > 0.0 && d <= 4.0)
+            }
             Screenshot { path: Some(p) } => matches!(
                 p.extension().and_then(|x| x.to_str()),
                 Some("png" | "jpg" | "jpeg")
@@ -326,4 +345,16 @@ fn validation() {
         parse(br#"[{"action":"handleDialog"},{"action":"assertDownload","filename":".pdf"}]"#)
             .is_ok()
     );
+    assert!(parse(br#"[{"action":"setViewport","width":1440,"height":900}]"#).is_ok());
+    assert!(
+        parse(br#"[{"action":"setViewport","width":1280,"height":720,"deviceScaleFactor":2,"mobile":false}]"#)
+            .is_ok()
+    );
+    for bad_vp in [
+        r#"[{"action":"setViewport","width":0,"height":900}]"#,
+        r#"[{"action":"setViewport","width":1440,"height":9999}]"#,
+        r#"[{"action":"setViewport","width":1440,"height":900,"deviceScaleFactor":0}]"#,
+    ] {
+        assert!(parse(bad_vp.as_bytes()).is_err(), "{bad_vp}");
+    }
 }

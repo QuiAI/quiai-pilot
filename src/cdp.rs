@@ -725,6 +725,24 @@ impl Page {
                 AssertLog { stream, contains } => {
                     return Ok(self.context.logged(*stream, contains));
                 }
+                SetViewport {
+                    width,
+                    height,
+                    device_scale_factor,
+                    mobile,
+                } => {
+                    self.call(
+                        "Emulation.setDeviceMetricsOverride",
+                        json!({
+                            "width": width,
+                            "height": height,
+                            "deviceScaleFactor": device_scale_factor.unwrap_or(1.0),
+                            "mobile": mobile,
+                        }),
+                    )
+                    .await?;
+                    return Ok(true);
+                }
                 Click { locator }
                 | Hover { locator }
                 | Fill { locator, .. }
