@@ -280,8 +280,7 @@ pub fn parse(data: &[u8], secrets: &mut template::Secrets) -> Result<Vec<Step>> 
             } => {
                 (100..=7680).contains(width)
                     && (100..=4320).contains(height)
-                    && device_scale_factor
-                        .is_none_or(|d| d.is_finite() && d > 0.0 && d <= 4.0)
+                    && device_scale_factor.is_none_or(|d| d.is_finite() && d > 0.0 && d <= 4.0)
             }
             Screenshot { path: Some(p) } => matches!(
                 p.extension().and_then(|x| x.to_str()),
