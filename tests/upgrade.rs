@@ -24,9 +24,9 @@ fn check_and_upgrade_in_place() {
 set -eu
 for arg in "$@"; do
     case "$arg" in
-        https://api.github.com/repos/TaiAiAc/quiteer-pilot/releases/latest)
+        https://api.github.com/repos/QuiAI/quiai-pilot/releases/latest)
             printf '{"tag_name":"v%s"}' "$TAG"; exit 0 ;;
-        https://github.com/TaiAiAc/quiteer-pilot/releases/download/v"$TAG"/*) file=${arg##*/} ;;
+        https://github.com/QuiAI/quiai-pilot/releases/download/v"$TAG"/*) file=${arg##*/} ;;
     esac
 done
 case "$file" in
@@ -139,9 +139,9 @@ fn upgrade_reports_installed_version_when_skill_refresh_fails() {
 set -eu
 for arg in "$@"; do
     case "$arg" in
-        https://api.github.com/repos/TaiAiAc/quiteer-pilot/releases/latest)
+        https://api.github.com/repos/QuiAI/quiai-pilot/releases/latest)
             printf '{"tag_name":"v%s"}' "$TAG"; exit 0 ;;
-        https://github.com/TaiAiAc/quiteer-pilot/releases/download/v"$TAG"/*) file=${arg##*/} ;;
+        https://github.com/QuiAI/quiai-pilot/releases/download/v"$TAG"/*) file=${arg##*/} ;;
     esac
 done
 case "$file" in

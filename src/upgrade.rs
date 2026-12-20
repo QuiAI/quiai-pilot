@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{env, process::Command};
 
-const API: &str = "https://api.github.com/repos/TaiAiAc/quiteer-pilot/releases/latest";
+const API: &str = "https://api.github.com/repos/QuiAI/quiai-pilot/releases/latest";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 fn normalize_tag(tag: &str) -> &str {

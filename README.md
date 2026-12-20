@@ -1,4 +1,4 @@
-# quiteer-pilot
+# QuiAI Pilot
 
 `qpilot` 是给 Coding Harness 按需调用的本地 Web 和桌面应用验收工具。一个 Rust 二进制同时承担 CLI 和 Daemon，直接连接原生 CDP。无需 Node.js、Playwright 或浏览器驱动。嵌入二进制的短脚本只在目标页面的 JavaScript 上下文中运行。
 
@@ -22,12 +22,12 @@
 
 ### 预编译版
 
-从 [GitHub Releases](https://github.com/TaiAiAc/quiteer-pilot/releases/latest) 安装最新稳定版，无需克隆项目或安装 Rust。命令会执行仓库中的脚本，可先查看 [install.sh](scripts/install.sh) 和 [install.ps1](scripts/install.ps1)。脚本按平台下载归档并校验 SHA256SUMS.txt，校验失败时保留原安装。
+从 [GitHub Releases](https://github.com/QuiAI/quiai-pilot/releases/latest) 安装最新稳定版，无需克隆项目或安装 Rust。命令会执行仓库中的脚本，可先查看 [install.sh](scripts/install.sh) 和 [install.ps1](scripts/install.ps1)。脚本按平台下载归档并校验 SHA256SUMS.txt，校验失败时保留原安装。
 
 **Linux x86_64（glibc）、macOS Apple Silicon 和 Intel**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/TaiAiAc/quiteer-pilot/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/QuiAI/quiai-pilot/main/scripts/install.sh | sh
 ```
 
 默认安装到 `~/.local/bin/qpilot`。如果当前 shell 找不到命令，在 shell 配置中加入 `export PATH="$HOME/.local/bin:$PATH"` 并重新打开终端。
@@ -35,7 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/TaiAiAc/quiteer-pilot/main/scripts/
 **Windows x64 PowerShell**
 
 ```powershell
-irm https://raw.githubusercontent.com/TaiAiAc/quiteer-pilot/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/QuiAI/quiai-pilot/main/scripts/install.ps1 | iex
 ```
 
 默认安装到 `%LOCALAPPDATA%\Programs\qpilot` 并加入用户 PATH。两套脚本均可用环境变量 `QPILOT_INSTALL_DIR` 指定目录，指定后自行配置 PATH。离线安装时把对应归档和 SHA256SUMS.txt 放在同一目录，设置 `QPILOT_RELEASE_DIR` 指向该目录后运行本地脚本。
@@ -47,7 +47,7 @@ irm https://raw.githubusercontent.com/TaiAiAc/quiteer-pilot/main/scripts/install
 已安装稳定版 Rust 时，可从 GitHub 全局安装。
 
 ```sh
-cargo install --git https://github.com/TaiAiAc/quiteer-pilot --locked
+cargo install --git https://github.com/QuiAI/quiai-pilot --locked
 ```
 
 在源码目录执行 `cargo install --path . --locked` 也可安装。

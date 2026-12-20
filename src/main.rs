@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 #[derive(Parser)]
 #[command(
+    name = "quiteer-pilot",
     version,
     about = "Verify local browser and desktop UI sessions via CDP"
 )]

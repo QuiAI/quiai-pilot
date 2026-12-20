@@ -8,10 +8,10 @@
     $tag = $env:QPILOT_RELEASE_TAG
     if (-not $env:QPILOT_RELEASE_DIR) {
         if (-not $tag) {
-            $tag = (Invoke-RestMethod -Uri 'https://api.github.com/repos/TaiAiAc/quiteer-pilot/releases/latest' -TimeoutSec 30).tag_name
+            $tag = (Invoke-RestMethod -Uri 'https://api.github.com/repos/QuiAI/quiai-pilot/releases/latest' -TimeoutSec 30).tag_name
         }
         if ($tag -cnotmatch '^v?[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid release tag' }
-        $base = "https://github.com/TaiAiAc/quiteer-pilot/releases/download/$tag"
+        $base = "https://github.com/QuiAI/quiai-pilot/releases/download/$tag"
     }
     $dest = if ($env:QPILOT_INSTALL_DIR) { $env:QPILOT_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\qpilot' }
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())

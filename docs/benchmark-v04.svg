@@ -120,5 +120,5 @@
 
   <!-- Footer -->
   <text x="36" y="498" fill="#64748B" font-size="11.5">环境：Windows x64 Release 构建（a02d2d5 + PR #36）· 本地合成测试页 · 详见仓库 BENCHMARK.md</text>
-  <text x="1084" y="498" fill="#475569" font-size="11.5" text-anchor="end">github.com/TaiAiAc/quiteer-pilot</text>
+  <text x="1084" y="498" fill="#475569" font-size="11.5" text-anchor="end">github.com/QuiAI/quiai-pilot</text>
 </svg>

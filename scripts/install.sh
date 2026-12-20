@@ -10,7 +10,7 @@ install_qpilot() (
     esac
     archive="qpilot-$target.tar.gz"
     # Resolve Latest once, so a release rollover cannot mix checksums and archives.
-    releases=https://github.com/TaiAiAc/quiteer-pilot/releases
+    releases=https://github.com/QuiAI/quiai-pilot/releases
     tag=${QPILOT_RELEASE_TAG:-}
     if [ -z "${QPILOT_RELEASE_DIR:-}" ]; then
         if [ -z "$tag" ]; then
